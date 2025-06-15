@@ -188,7 +188,7 @@ impl Config {
         let manager_config = self.get_manager_config();
         let manager = crate::Manager::from_config(pg_config, tls, manager_config);
         let pool_config = self.get_pool_config();
-        Ok(Pool::builder(manager).config(pool_config))
+        Ok(Pool::builder(manager.into()).config(pool_config))
     }
 
     /// Returns [`tokio_postgres::Config`] which can be used to connect to
