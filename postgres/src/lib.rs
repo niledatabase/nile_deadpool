@@ -148,7 +148,12 @@ impl managed::Manager for Manager {
     // This manager always uses the configured database, so no database identifier is needed.
     type LdbId = ();
 
-    async fn create(&self, _: &Self::LdbId) -> Result<ClientWrapper, Error> {
+    // Role overrides are ignored; connections use the configured user.
+    async fn create(
+        &self,
+        _: &Self::LdbId,
+        _: Option<&str>,
+    ) -> Result<ClientWrapper, Error> {
         let (client, conn_task) = self.connect.connect(&self.pg_config).await?;
         let client_wrapper = ClientWrapper::new(client, conn_task);
         self.statement_caches
@@ -161,6 +166,8 @@ impl managed::Manager for Manager {
         client: &mut ClientWrapper,
         _: &Metrics,
         _: &Self::LdbId,
+        // Recycling does not switch users either.
+        _: Option<&str>,
     ) -> RecycleResult {
         if client.is_closed() {
             tracing::warn!(target: "deadpool.postgres", "Connection could not be recycled: Connection closed");
