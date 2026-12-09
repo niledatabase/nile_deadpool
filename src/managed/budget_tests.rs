@@ -23,6 +23,7 @@ pub(super) struct TestManager {
     fail_create: AtomicBool,
     fail_recycle: AtomicBool,
     create_gate: Mutex<Option<Arc<Semaphore>>>,
+    recycle_gate: Mutex<Option<Arc<Semaphore>>>,
 }
 
 #[derive(Debug)]
@@ -75,6 +76,10 @@ impl Manager for TestManager {
             role,
             "recycle must not switch roles"
         );
+        let gate = self.recycle_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.fail_recycle.swap(false, Ordering::SeqCst) {
             Err(RecycleError::message("recycling failed"))
         } else {
@@ -636,4 +641,193 @@ fn concurrent_identity_churn_keeps_connections_separate_and_bounded() {
             }
             assert!(pool.manager().live.load(Ordering::SeqCst) <= 3);
         });
+}
+
+fn waiting_metapool(size: usize) -> MetaPool<TestManager> {
+    MetaPool::builder(TestManager::default())
+        .max_size(size)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn databases_take_turns_and_roles_share_fifo_order() {
+    run(async {
+        let pool = waiting_metapool(1);
+        let holder = pool.get(&0, None).await.unwrap();
+        let identities = [
+            (1, Some("admin")),
+            (1, Some("reader")),
+            (1, None),
+            (2, None),
+            (2, Some("reader")),
+            (3, None),
+        ];
+        let mut requests = Vec::new();
+        for (db, role) in &identities {
+            let mut request = Box::pin(pool.get(db, *role));
+            assert_pending(request.as_mut()).await;
+            requests.push(Some(request));
+        }
+        drop(holder);
+        for index in [0, 3, 5, 1, 4, 2] {
+            // Poll every other waiter first: executor polling order must not affect admission.
+            for (other_index, request) in requests.iter_mut().enumerate() {
+                if other_index != index {
+                    if let Some(request) = request {
+                        assert_pending(request.as_mut()).await;
+                    }
+                }
+            }
+            let connection =
+                tokio::time::timeout(Duration::from_secs(1), requests[index].take().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(connection.db, identities[index].0);
+            assert_eq!(connection.role.as_deref(), identities[index].1);
+            drop(connection);
+        }
+    });
+}
+
+#[test]
+fn warm_identity_cannot_bypass_another_databases_turn() {
+    run(async {
+        let pool = waiting_metapool(1);
+        let holder = pool.get(&1, None).await.unwrap();
+        let mut other = Box::pin(pool.get(&2, None));
+        assert_pending(other.as_mut()).await;
+        let mut same = Box::pin(pool.get(&1, None));
+        assert_pending(same.as_mut()).await;
+        drop(holder);
+        assert_pending(same.as_mut()).await;
+        drop(other.await.unwrap());
+        assert!(same.await.is_ok());
+    });
+}
+
+#[test]
+fn cancelled_database_turn_does_not_block_other_databases() {
+    run(async {
+        let pool = waiting_metapool(1);
+        let holder = pool.get(&0, None).await.unwrap();
+        let mut cancelled = Box::pin(pool.get(&1, Some("reader")));
+        assert_pending(cancelled.as_mut()).await;
+        let mut next = Box::pin(pool.get(&2, None));
+        assert_pending(next.as_mut()).await;
+        drop(cancelled);
+        drop(holder);
+        assert!(tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .unwrap()
+            .is_ok());
+    });
+}
+
+#[test]
+fn queued_requests_have_independent_wait_timeouts() {
+    run(async {
+        let pool = MetaPool::<TestManager>::builder(TestManager::default())
+            .max_size(1)
+            .runtime(Runtime::Tokio1)
+            .wait_timeout(Some(Duration::from_millis(5)))
+            .build()
+            .unwrap();
+        let holder = pool.get(&0, None).await.unwrap();
+        let mut first = Box::pin(pool.get(&1, None));
+        assert_pending(first.as_mut()).await;
+        let mut second = Box::pin(pool.get(&2, None));
+        assert_pending(second.as_mut()).await;
+        // The second request must time out even while the first request is not polled.
+        assert_wait_timeout(
+            tokio::time::timeout(Duration::from_secs(1), second)
+                .await
+                .unwrap(),
+        );
+        assert_wait_timeout(first.await);
+        drop(holder);
+        assert!(pool.get(&3, None).await.is_ok());
+    });
+}
+
+#[test]
+fn slow_creation_does_not_hold_the_scheduler_turn() {
+    run(async {
+        let pool = waiting_metapool(2);
+        *pool.manager().create_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+        let mut slow = Box::pin(pool.get(&1, None));
+        assert_pending(slow.as_mut()).await;
+        *pool.manager().create_gate.lock().unwrap() = None;
+        let other = tokio::time::timeout(Duration::from_secs(1), pool.get(&2, None))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(slow);
+        // Cancelling creation also returns its already-reserved capacity.
+        let third = pool.get(&3, Some("reader")).await.unwrap();
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 2);
+        drop(other);
+        drop(third);
+    });
+}
+
+#[test]
+fn slow_recycling_does_not_hold_the_scheduler_turn() {
+    run(async {
+        let pool = waiting_metapool(2);
+        drop(pool.get(&1, Some("reader")).await.unwrap());
+        *pool.manager().recycle_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+        let mut slow = Box::pin(pool.get(&1, Some("reader")));
+        assert_pending(slow.as_mut()).await;
+        let other = tokio::time::timeout(Duration::from_secs(1), pool.get(&2, None))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(slow);
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 1);
+        drop(other);
+    });
+}
+
+#[test]
+fn failed_recycling_takes_a_new_turn_behind_waiting_databases() {
+    run(async {
+        let pool = waiting_metapool(1);
+        drop(pool.get(&1, None).await.unwrap());
+        let gate = Arc::new(Semaphore::new(0));
+        *pool.manager().recycle_gate.lock().unwrap() = Some(gate.clone());
+        pool.manager().fail_recycle.store(true, Ordering::SeqCst);
+        let mut retrying = Box::pin(pool.get(&1, None));
+        assert_pending(retrying.as_mut()).await;
+        let mut next = Box::pin(pool.get(&2, None));
+        assert_pending(next.as_mut()).await;
+        *pool.manager().recycle_gate.lock().unwrap() = None;
+        gate.add_permits(1);
+        assert_pending(retrying.as_mut()).await;
+        drop(next.await.unwrap());
+        assert!(retrying.await.is_ok());
+    });
+}
+
+#[test]
+fn disconnect_wakes_requests_waiting_for_their_scheduling_turn() {
+    run(async {
+        let pool = waiting_metapool(1);
+        let holder = pool.get(&0, None).await.unwrap();
+        let mut first = Box::pin(pool.get(&1, None));
+        assert_pending(first.as_mut()).await;
+        let mut disconnected = Box::pin(pool.get(&2, Some("reader")));
+        assert_pending(disconnected.as_mut()).await;
+        pool.disconnect_ldb(&2).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), disconnected)
+                .await
+                .unwrap(),
+            Err(PoolError::Closed)
+        ));
+        drop(holder);
+        assert!(first.await.is_ok());
+    });
 }

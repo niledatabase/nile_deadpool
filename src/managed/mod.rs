@@ -57,6 +57,7 @@ mod errors;
 mod hooks;
 mod metapool;
 mod metrics;
+mod scheduler;
 pub mod reexports;
 
 use std::{
@@ -376,6 +377,26 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         ldb_id: &M::LdbId,
         rolname: Option<&str>,
     ) -> Result<W, PoolError<M::Error>> {
+        self.checkout(timeouts, ldb_id, rolname, None).await
+    }
+
+    async fn scheduled_get(
+        &self,
+        ldb_id: &M::LdbId,
+        rolname: Option<&str>,
+        request: scheduler::Request<M::LdbId>,
+    ) -> Result<W, PoolError<M::Error>> {
+        self.checkout(&self.timeouts(), ldb_id, rolname, Some(request))
+            .await
+    }
+
+    async fn checkout(
+        &self,
+        timeouts: &Timeouts,
+        ldb_id: &M::LdbId,
+        rolname: Option<&str>,
+        mut request: Option<scheduler::Request<M::LdbId>>,
+    ) -> Result<W, PoolError<M::Error>> {
         let _ = self.inner.users.fetch_add(1, Ordering::Relaxed);
         let users_guard = DropGuard(|| {
             let _ = self.inner.users.fetch_sub(1, Ordering::Relaxed);
@@ -383,57 +404,90 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                 coordinator.availability_changed.notify_waiters();
             }
         });
+        let non_blocking = timeouts.wait == Some(Duration::ZERO);
 
-        let non_blocking = match timeouts.wait {
-            Some(t) => t.as_nanos() == 0,
-            None => false,
-        };
-
-        let permit = if non_blocking {
-            self.inner.semaphore.try_acquire().map_err(|e| match e {
-                TryAcquireError::Closed => PoolError::Closed,
-                TryAcquireError::NoPermits => PoolError::Timeout(TimeoutType::Wait),
-            })?
-        } else {
-            apply_timeout(
-                self.inner.runtime,
-                TimeoutType::Wait,
-                timeouts.wait,
-                async {
+        loop {
+            let reserve = async {
+                if let Some(request) = &request {
+                    request
+                        .wait_turn::<M::Error>(&self.inner.semaphore, non_blocking)
+                        .await?;
+                }
+                let permit = if non_blocking {
+                    self.inner.semaphore.try_acquire().map_err(|e| match e {
+                        TryAcquireError::Closed => PoolError::Closed,
+                        TryAcquireError::NoPermits => PoolError::Timeout(TimeoutType::Wait),
+                    })?
+                } else {
                     self.inner
                         .semaphore
                         .acquire()
                         .await
-                        .map_err(|_| PoolError::Closed)
-                },
-            )
-            .await?
-        };
-
-        let inner_obj = loop {
-            let inner_obj = match self.inner.config.queue_mode {
-                QueueMode::Fifo => self.inner.slots.lock().unwrap().vec.pop_front(),
-                QueueMode::Lifo => self.inner.slots.lock().unwrap().vec.pop_back(),
-                QueueMode::None => None,
+                        .map_err(|_| PoolError::Closed)?
+                };
+                // One wait timeout covers scheduling, the local slot and global capacity.
+                let capacity_timeouts = Timeouts {
+                    wait: if non_blocking {
+                        Some(Duration::ZERO)
+                    } else {
+                        None
+                    },
+                    ..*timeouts
+                };
+                loop {
+                    let inner_obj = match self.inner.config.queue_mode {
+                        QueueMode::Fifo => self.inner.slots.lock().unwrap().vec.pop_front(),
+                        QueueMode::Lifo => self.inner.slots.lock().unwrap().vec.pop_back(),
+                        QueueMode::None => None,
+                    };
+                    if let Some(inner_obj) = inner_obj {
+                        return Ok::<_, PoolError<M::Error>>((permit, Some(inner_obj), None));
+                    }
+                    match self.acquire_connection_permit(&capacity_timeouts).await? {
+                        CreatePermit::Ready(connection_permit) => {
+                            return Ok((permit, None, connection_permit));
+                        }
+                        CreatePermit::Retry => (),
+                    }
+                }
             };
-            let inner_obj = if let Some(inner_obj) = inner_obj {
-                self.try_recycle(timeouts, inner_obj, ldb_id, rolname).await?
+            let (permit, inner_obj, connection_permit) = if non_blocking {
+                reserve.await?
             } else {
-                self.try_create(timeouts, ldb_id, rolname).await?
+                apply_timeout(
+                    self.inner.runtime,
+                    TimeoutType::Wait,
+                    timeouts.wait,
+                    reserve,
+                )
+                .await?
+            };
+            if let Some(request) = &mut request {
+                request.complete();
+            }
+
+            let inner_obj = if let Some(inner_obj) = inner_obj {
+                self.try_recycle(timeouts, inner_obj, ldb_id, rolname)
+                    .await?
+            } else {
+                self.try_create(timeouts, ldb_id, rolname, connection_permit)
+                    .await?
             };
             if let Some(inner_obj) = inner_obj {
-                break inner_obj;
+                users_guard.disarm();
+                permit.forget();
+                return Ok(Object {
+                    inner: Some(inner_obj),
+                    pool: Arc::downgrade(&self.inner),
+                }
+                .into());
             }
-        };
-
-        users_guard.disarm();
-        permit.forget();
-
-        Ok(Object {
-            inner: Some(inner_obj),
-            pool: Arc::downgrade(&self.inner),
+            // Recycling failed. Release the local reservation and take another turn.
+            drop(permit);
+            if let Some(request) = &mut request {
+                request.requeue();
+            }
         }
-        .into())
     }
 
     #[inline]
@@ -524,13 +578,11 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
             TimeoutType::Wait,
             timeouts.wait,
             std::future::poll_fn(|cx| {
-                if changed.as_mut().poll(cx).is_ready() {
+                while changed.as_mut().poll(cx).is_ready() {
                     changed.set(self.inner.availability_changed.notified());
-                    let _ = changed.as_mut().poll(cx);
                 }
-                if shared_notification.as_mut().poll(cx).is_ready() {
+                while shared_notification.as_mut().poll(cx).is_ready() {
                     shared_notification.set(shared_changed.notified());
-                    let _ = shared_notification.as_mut().poll(cx);
                 }
                 if self.inner.semaphore.is_closed() {
                     return std::task::Poll::Ready(Err(PoolError::Closed));
@@ -563,11 +615,8 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         timeouts: &Timeouts,
         ldb_id: &M::LdbId,
         rolname: Option<&str>,
+        connection_permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Option<ObjectInner<M>>, PoolError<M::Error>> {
-        let connection_permit = match self.acquire_connection_permit(timeouts).await? {
-            CreatePermit::Ready(permit) => permit,
-            CreatePermit::Retry => return Ok(None),
-        };
         let mut unready_obj = UnreadyObject {
             inner: Some(ObjectInner {
                 obj: apply_timeout(
@@ -715,6 +764,9 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         self.resize(0);
         self.inner.semaphore.close();
         self.inner.availability_changed.notify_waiters();
+        if let Some(coordinator) = self.inner.coordinator.as_ref().and_then(Weak::upgrade) {
+            coordinator.availability_changed.notify_waiters();
+        }
     }
 
     /// Indicates whether this [`Pool`] has been closed.
@@ -792,9 +844,7 @@ where
 impl<M: Manager> PoolInner<M> {
     fn reclaim_idle(&self, sequence: u64) -> bool {
         let mut slots = self.slots.lock().unwrap();
-        if self.users.load(Ordering::Relaxed) > slots.size
-            || slots.vec.front().map(|obj| obj.idle_sequence) != Some(sequence)
-        {
+        if slots.vec.front().map(|obj| obj.idle_sequence) != Some(sequence) {
             return false;
         }
         let Ok(permit) = self.semaphore.try_acquire() else {

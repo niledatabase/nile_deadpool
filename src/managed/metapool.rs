@@ -12,7 +12,8 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 use super::{
-    BuildError, Manager, Object, Pool, PoolConfig, PoolError, PoolInner, Runtime, Timeouts,
+    scheduler::Scheduler, BuildError, Manager, Object, Pool, PoolConfig, PoolError, PoolInner,
+    Runtime, Timeouts,
 };
 
 type PoolKey<L> = (L, Option<String>);
@@ -23,6 +24,11 @@ type PoolKey<L> = (L, Option<String>);
 /// connection from another identity can be destroyed to make room. Connections
 /// currently in use are never reclaimed. Named roles and the default role are
 /// distinct identities; recycling never requires switching database or role.
+///
+/// Waiting requests are admitted in FIFO order within each database and round-robin
+/// order across databases. Roles share their database's turn. A turn ends once a
+/// connection or creation capacity is reserved, before backend work begins; completion
+/// order can differ. Failed recycling rejoins the queue for a new turn.
 ///
 /// Idle connections, creation in progress, and connections checked out from removed
 /// pools count toward the limit. Explicitly detached objects leave pool accounting.
@@ -40,6 +46,7 @@ pub(super) struct MetaPoolInner<M: Manager> {
     connection_budget: Arc<Semaphore>,
     pub(super) availability_changed: Arc<Notify>,
     idle_sequence: AtomicU64,
+    scheduler: Arc<Scheduler<M::LdbId>>,
 }
 
 impl<M: Manager> MetaPoolInner<M> {
@@ -47,8 +54,9 @@ impl<M: Manager> MetaPoolInner<M> {
         self.idle_sequence.fetch_add(1, Ordering::Relaxed)
     }
 
-    // Reclaim one oldest idle connection. Skip groups with waiting requests and
-    // release all registry locks before invoking the manager or dropping the object.
+    // Reclaim one oldest idle connection for the admitted request, even if the
+    // donor has queued requests. The scheduler decides which database gets the
+    // next connection. Release registry locks before invoking the manager.
     pub(super) fn reclaim_idle(&self, requester: &Arc<PoolInner<M>>) -> bool {
         let candidate = {
             let pools = self.pools.lock().unwrap();
@@ -59,9 +67,6 @@ impl<M: Manager> MetaPoolInner<M> {
                         return None;
                     }
                     let slots = pool.inner.slots.lock().unwrap();
-                    if pool.inner.users.load(Ordering::Relaxed) > slots.size {
-                        return None;
-                    }
                     slots
                         .vec
                         .front()
@@ -81,6 +86,8 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
 
     pub(crate) fn from_builder(builder: MetaPoolBuilder<M, W>) -> Result<Self, BuildError> {
         let runtime = builder.runtime.ok_or(BuildError::NoRuntimeSpecified)?;
+        let availability_changed = Arc::new(Notify::new());
+        let scheduler = Arc::new(Scheduler::new(availability_changed.clone()));
         Ok(Self {
             inner: Arc::new(MetaPoolInner {
                 manager: builder.manager,
@@ -88,8 +95,9 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
                 config: builder.config,
                 runtime,
                 pools: Mutex::new(HashMap::new()),
-                availability_changed: Arc::new(Notify::new()),
+                availability_changed,
                 idle_sequence: AtomicU64::new(0),
+                scheduler,
             }),
             _wrapper: PhantomData,
         })
@@ -134,7 +142,10 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
                 })
                 .clone()
         };
-        pool.get(ldb_id, rolname).await.map(W::from)
+        let request = self.inner.scheduler.enqueue(ldb_id.clone());
+        pool.scheduled_get(ldb_id, rolname, request)
+            .await
+            .map(W::from)
     }
 
     /// Removes every role pool for the database.

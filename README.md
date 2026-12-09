@@ -22,6 +22,16 @@ There is no fixed reservation per database or role, and empty groups are removed
 as requests arrive. Idle connections are kept for reuse until capacity is needed;
 there is no background idle expiry in this implementation.
 
+Waiting requests take turns by database, with FIFO ordering within each database.
+Roles share the database's turn instead of receiving additional scheduling priority.
+Each turn reserves a reusable connection or capacity to create one, then releases
+scheduling to the next database before creation or recycling runs. This orders
+admission, not completion. A failed recycle rejoins the queue for another turn.
+Cancellation, wait timeouts and database disconnection remove pending requests.
+The wait timeout covers scheduling and capacity acquisition together; creation and
+recycling use their own configured timeouts. Direct use of an ordinary `Pool`
+does not participate in MetaPool's database scheduling.
+
 Idle connections, connections being created, and checked-out connections from
 removed pools all count toward the global limit. Explicitly detached connections
 leave pool accounting; backend disconnection may complete asynchronously after
