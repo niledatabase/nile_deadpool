@@ -1,5 +1,7 @@
 use std::{fmt, marker::PhantomData, sync::Arc, time::Duration};
 
+use tokio::sync::Semaphore;
+
 use crate::Runtime;
 
 use super::{
@@ -47,6 +49,7 @@ where
     pub(crate) config: PoolConfig,
     pub(crate) runtime: Option<Runtime>,
     pub(crate) hooks: Hooks<M>,
+    pub(crate) connection_budget: Option<Arc<Semaphore>>,
     _wrapper: PhantomData<fn() -> W>,
 }
 
@@ -78,6 +81,7 @@ where
             config: PoolConfig::default(),
             runtime: None,
             hooks: Hooks::default(),
+            connection_budget: None,
             _wrapper: PhantomData,
         }
     }

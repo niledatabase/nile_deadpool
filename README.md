@@ -17,8 +17,10 @@ The `MetaPool` is mostly a combination of:
 - a single "generic" `managed::Pool` for non cached ldbs, where the connections
   are never reused
 
-`MetaPool` does a best effort to not use more than the configured number of
-connection globally, but may temporarily do.
+`MetaPool` shares a connection budget across all its pools. Idle connections,
+connections being created, and checked-out connections from evicted pools all
+count toward this limit. Explicitly detached connections leave pool accounting;
+backend disconnection may complete asynchronously after an object is dropped.
 
 Changes are also done on `managed::Pool`.  The `Manager` trait has a new
 associated type:

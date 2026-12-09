@@ -1,6 +1,7 @@
 use std::{fmt, marker::PhantomData, sync::Arc, time::Duration};
 
 use moka::future::Cache;
+use tokio::sync::Semaphore;
 
 use super::{
     BuildError, Manager, Object, Pool, PoolConfig, PoolError, QueueMode, Runtime, Timeouts,
@@ -16,10 +17,10 @@ const META_POOL_AVG_SIZE: u64 = 5;
 /// Wraps some logic on top of a plain `Pool` to handle a limited number of per-ldbid pools, which
 /// the expected reuse and recycling logic, and never reused connections for everything else.
 ///
-/// Note that this does NOT guarantee that the provided maximum pool size will never be reached.
-/// When a per-ldb pool is discarded the pooled connection still attached to it will continue to
-/// live and won't be accounted for in the global maximum size.  They will eventually be destroyed
-/// so the extra connection count is only temporary.
+/// The maximum size limits all managed connections, including idle connections, creation
+/// in progress, and connections still checked out from an evicted pool. Objects explicitly
+/// detached through `Object::take()` or `Pool::retain()` leave this accounting. Backend
+/// disconnection may finish asynchronously after an object is dropped.
 pub struct MetaPool<M: Manager, W: From<Object<M>> = Object<M>> {
     runtime: Option<Runtime>,
     manager: Arc<M>,
@@ -27,6 +28,7 @@ pub struct MetaPool<M: Manager, W: From<Object<M>> = Object<M>> {
     queue_mode: QueueMode,
     meta: Cache<M::LdbId, Arc<Pool<M, W>>>,
     generic: Pool<M, W>,
+    connection_budget: Arc<Semaphore>,
 }
 
 impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
@@ -56,6 +58,8 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
         };
         let num_cached_ldb = (builder.config.max_size - generic_size) as u64 / META_POOL_AVG_SIZE;
 
+        let connection_budget = Arc::new(Semaphore::new(builder.config.max_size));
+
         // Generic pool that will never queue and recycle connections.
         let generic = MetaPool::create_one_pool(
             builder.manager.clone(),
@@ -63,6 +67,7 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
             generic_size,
             QueueMode::None,
             builder.runtime,
+            connection_budget.clone(),
         )?;
 
         // Create a new Timeouts for the meta pool.  We use the provded Timeouts, except the `wait`
@@ -82,6 +87,7 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
             queue_mode: builder.config.queue_mode,
             meta: Cache::new(num_cached_ldb),
             generic,
+            connection_budget,
         })
     }
 
@@ -92,12 +98,15 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
         size: usize,
         queue_mode: QueueMode,
         runtime: Option<Runtime>,
+        connection_budget: Arc<Semaphore>,
     ) -> Result<Pool<M, W>, BuildError> {
         let mut builder = Pool::builder(manager).config(PoolConfig {
             max_size: size,
             timeouts,
             queue_mode,
         });
+
+        builder.connection_budget = Some(connection_budget);
 
         if let Some(runtime) = runtime {
             builder = builder.runtime(runtime);
@@ -155,6 +164,7 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
                     META_POOL_AVG_SIZE as usize,
                     self.queue_mode,
                     self.runtime,
+                    self.connection_budget.clone(),
                 )
                 // The builder requires a runtime, so pool construction cannot fail here.
                 .unwrap();

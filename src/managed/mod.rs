@@ -49,6 +49,8 @@
 //! [`deadpool-postgres`](https://crates.io/crates/deadpool-postgres) crate.
 
 mod builder;
+#[cfg(all(test, feature = "rt_tokio_1"))]
+mod budget_tests;
 mod config;
 mod dropguard;
 mod errors;
@@ -75,7 +77,7 @@ use std::{
 use std::time::Instant;
 
 use deadpool_runtime::Runtime;
-use tokio::sync::{Semaphore, TryAcquireError};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 pub use crate::Status;
 
@@ -159,6 +161,11 @@ where
     }
 }
 
+enum CreatePermit {
+    Ready(Option<OwnedSemaphorePermit>),
+    Retry,
+}
+
 struct UnreadyObject<'a, M: Manager> {
     inner: Option<ObjectInner<M>>,
     pool: &'a PoolInner<M>,
@@ -189,11 +196,16 @@ pub(crate) struct ObjectInner<M: Manager> {
 
     /// Object metrics.
     metrics: Metrics,
+
+    // Keep capacity reserved until the object is dropped or detached from pool management.
+    // This field follows `obj` so the object is dropped before capacity is released.
+    _connection_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl<M: Manager> Object<M> {
     /// Takes this [`Object`] from its [`Pool`] permanently. This reduces the
-    /// size of the [`Pool`].
+    /// size of the [`Pool`]. The detached object no longer counts toward a
+    /// [`MetaPool`] connection budget.
     #[must_use]
     pub fn take(mut this: Self) -> M::Type {
         let mut inner = this.inner.take().unwrap().obj;
@@ -307,6 +319,8 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                 }),
                 users: AtomicUsize::new(0),
                 semaphore: Semaphore::new(builder.config.max_size),
+                connection_budget: builder.connection_budget,
+                availability_changed: Notify::new(),
                 config: builder.config,
                 hooks: builder.hooks,
                 runtime: builder.runtime,
@@ -445,6 +459,55 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         Ok(Some(unready_obj.ready()))
     }
 
+    // The shared budget counts idle objects and in-flight creation as well as checkouts.
+    async fn acquire_connection_permit(
+        &self,
+        timeouts: &Timeouts,
+    ) -> Result<CreatePermit, PoolError<M::Error>> {
+        let Some(budget) = &self.inner.connection_budget else {
+            return Ok(CreatePermit::Ready(None));
+        };
+        if !self.inner.slots.lock().unwrap().vec.is_empty() {
+            return Ok(CreatePermit::Retry);
+        }
+        if timeouts.wait == Some(Duration::ZERO) {
+            return budget
+                .clone()
+                .try_acquire_owned()
+                .map(|permit| CreatePermit::Ready(Some(permit)))
+                .map_err(|e| match e {
+                    TryAcquireError::Closed => PoolError::Closed,
+                    TryAcquireError::NoPermits => PoolError::Timeout(TimeoutType::Wait),
+                });
+        }
+
+        let acquire = budget.clone().acquire_owned();
+        let changed = self.inner.availability_changed.notified();
+        let mut acquire = std::pin::pin!(acquire);
+        let mut changed = std::pin::pin!(changed);
+        apply_timeout(
+            self.inner.runtime,
+            TimeoutType::Wait,
+            timeouts.wait,
+            std::future::poll_fn(|cx| {
+                // Register before inspecting state so returns and closure cannot be missed.
+                let notified = changed.as_mut().poll(cx).is_ready();
+                if self.inner.semaphore.is_closed() {
+                    return std::task::Poll::Ready(Err(PoolError::Closed));
+                }
+                if notified || !self.inner.slots.lock().unwrap().vec.is_empty() {
+                    return std::task::Poll::Ready(Ok(CreatePermit::Retry));
+                }
+                acquire.as_mut().poll(cx).map(|result| {
+                    result
+                        .map(|permit| CreatePermit::Ready(Some(permit)))
+                        .map_err(|_| PoolError::Closed)
+                })
+            }),
+        )
+        .await
+    }
+
     #[inline]
     async fn try_create(
         &self,
@@ -452,6 +515,10 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         ldb_id: &M::LdbId,
         rolname: Option<&str>,
     ) -> Result<Option<ObjectInner<M>>, PoolError<M::Error>> {
+        let connection_permit = match self.acquire_connection_permit(timeouts).await? {
+            CreatePermit::Ready(permit) => permit,
+            CreatePermit::Retry => return Ok(None),
+        };
         let mut unready_obj = UnreadyObject {
             inner: Some(ObjectInner {
                 obj: apply_timeout(
@@ -462,6 +529,7 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                 )
                 .await?,
                 metrics: Metrics::default(),
+                _connection_permit: connection_permit,
             }),
             pool: &self.inner,
         };
@@ -525,6 +593,8 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
 
     /// Retains only the objects specified by the given function.
     ///
+    /// Removed objects no longer count toward a [`MetaPool`] connection budget.
+    ///
     /// This function is typically used to remove objects from
     /// the pool based on their current state or metrics.
     ///
@@ -586,6 +656,7 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
     pub fn close(&self) {
         self.resize(0);
         self.inner.semaphore.close();
+        self.inner.availability_changed.notify_waiters();
     }
 
     /// Indicates whether this [`Pool`] has been closed.
@@ -626,6 +697,8 @@ struct PoolInner<M: Manager> {
     /// the number of [`Future`]s waiting for an [`Object`].
     users: AtomicUsize,
     semaphore: Semaphore,
+    connection_budget: Option<Arc<Semaphore>>,
+    availability_changed: Notify,
     config: PoolConfig,
     runtime: Option<Runtime>,
     hooks: hooks::Hooks<M>,
@@ -674,6 +747,8 @@ impl<M: Manager> PoolInner<M> {
             slots.vec.push_back(inner);
             drop(slots);
             self.semaphore.add_permits(1);
+            // A request waiting for global capacity can reuse this object instead.
+            self.availability_changed.notify_waiters();
         } else {
             slots.size -= 1;
             drop(slots);
