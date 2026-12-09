@@ -166,6 +166,21 @@ enum CreatePermit {
     Retry,
 }
 
+#[derive(Debug)]
+struct ConnectionPermit {
+    permit: Option<OwnedSemaphorePermit>,
+    availability_changed: Option<Arc<Notify>>,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        if let Some(changed) = &self.availability_changed {
+            changed.notify_waiters();
+        }
+    }
+}
+
 struct UnreadyObject<'a, M: Manager> {
     inner: Option<ObjectInner<M>>,
     pool: &'a PoolInner<M>,
@@ -199,7 +214,8 @@ pub(crate) struct ObjectInner<M: Manager> {
 
     // Keep capacity reserved until the object is dropped or detached from pool management.
     // This field follows `obj` so the object is dropped before capacity is released.
-    _connection_permit: Option<OwnedSemaphorePermit>,
+    _connection_permit: ConnectionPermit,
+    idle_sequence: u64,
 }
 
 impl<M: Manager> Object<M> {
@@ -313,13 +329,18 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
             inner: Arc::new(PoolInner {
                 manager: builder.manager,
                 slots: Mutex::new(Slots {
-                    vec: VecDeque::with_capacity(builder.config.max_size),
+                    vec: VecDeque::with_capacity(if builder.coordinator.is_some() {
+                        0
+                    } else {
+                        builder.config.max_size
+                    }),
                     size: 0,
                     max_size: builder.config.max_size,
                 }),
                 users: AtomicUsize::new(0),
                 semaphore: Semaphore::new(builder.config.max_size),
                 connection_budget: builder.connection_budget,
+                coordinator: builder.coordinator,
                 availability_changed: Notify::new(),
                 config: builder.config,
                 hooks: builder.hooks,
@@ -358,6 +379,9 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         let _ = self.inner.users.fetch_add(1, Ordering::Relaxed);
         let users_guard = DropGuard(|| {
             let _ = self.inner.users.fetch_sub(1, Ordering::Relaxed);
+            if let Some(coordinator) = self.inner.coordinator.as_ref().and_then(Weak::upgrade) {
+                coordinator.availability_changed.notify_waiters();
+            }
         });
 
         let non_blocking = match timeouts.wait {
@@ -470,7 +494,13 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         if !self.inner.slots.lock().unwrap().vec.is_empty() {
             return Ok(CreatePermit::Retry);
         }
+        let coordinator = self.inner.coordinator.as_ref().and_then(Weak::upgrade);
         if timeouts.wait == Some(Duration::ZERO) {
+            if budget.available_permits() == 0 {
+                if let Some(coordinator) = &coordinator {
+                    let _ = coordinator.reclaim_idle(&self.inner);
+                }
+            }
             return budget
                 .clone()
                 .try_acquire_owned()
@@ -481,24 +511,43 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                 });
         }
 
-        let acquire = budget.clone().acquire_owned();
-        let changed = self.inner.availability_changed.notified();
-        let mut acquire = std::pin::pin!(acquire);
-        let mut changed = std::pin::pin!(changed);
+        // Keep the same timeout and semaphore waiter across notifications from other groups.
+        let shared_changed = coordinator.as_ref().map(|c| c.availability_changed.clone());
+        let shared_changed = shared_changed
+            .as_deref()
+            .unwrap_or(&self.inner.availability_changed);
+        let mut shared_notification = Box::pin(shared_changed.notified());
+        let mut changed = Box::pin(self.inner.availability_changed.notified());
+        let mut acquire = Box::pin(budget.clone().acquire_owned());
         apply_timeout(
             self.inner.runtime,
             TimeoutType::Wait,
             timeouts.wait,
             std::future::poll_fn(|cx| {
-                // Register before inspecting state so returns and closure cannot be missed.
-                let notified = changed.as_mut().poll(cx).is_ready();
+                if changed.as_mut().poll(cx).is_ready() {
+                    changed.set(self.inner.availability_changed.notified());
+                    let _ = changed.as_mut().poll(cx);
+                }
+                if shared_notification.as_mut().poll(cx).is_ready() {
+                    shared_notification.set(shared_changed.notified());
+                    let _ = shared_notification.as_mut().poll(cx);
+                }
                 if self.inner.semaphore.is_closed() {
                     return std::task::Poll::Ready(Err(PoolError::Closed));
                 }
-                if notified || !self.inner.slots.lock().unwrap().vec.is_empty() {
+                if !self.inner.slots.lock().unwrap().vec.is_empty() {
                     return std::task::Poll::Ready(Ok(CreatePermit::Retry));
                 }
-                acquire.as_mut().poll(cx).map(|result| {
+                let result = acquire.as_mut().poll(cx);
+                if result.is_pending() {
+                    if let Some(coordinator) = &coordinator {
+                        if coordinator.reclaim_idle(&self.inner) {
+                            // A freed permit may have gone to an older waiter.
+                            cx.waker().wake_by_ref();
+                        }
+                    }
+                }
+                result.map(|result| {
                     result
                         .map(|permit| CreatePermit::Ready(Some(permit)))
                         .map_err(|_| PoolError::Closed)
@@ -529,7 +578,16 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                 )
                 .await?,
                 metrics: Metrics::default(),
-                _connection_permit: connection_permit,
+                _connection_permit: ConnectionPermit {
+                    permit: connection_permit,
+                    availability_changed: self
+                        .inner
+                        .coordinator
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .map(|coordinator| coordinator.availability_changed.clone()),
+                },
+                idle_sequence: 0,
             }),
             pool: &self.inner,
         };
@@ -698,6 +756,7 @@ struct PoolInner<M: Manager> {
     users: AtomicUsize,
     semaphore: Semaphore,
     connection_budget: Option<Arc<Semaphore>>,
+    coordinator: Option<Weak<metapool::MetaPoolInner<M>>>,
     availability_changed: Notify,
     config: PoolConfig,
     runtime: Option<Runtime>,
@@ -731,6 +790,25 @@ where
 }
 
 impl<M: Manager> PoolInner<M> {
+    fn reclaim_idle(&self, sequence: u64) -> bool {
+        let mut slots = self.slots.lock().unwrap();
+        if self.users.load(Ordering::Relaxed) > slots.size
+            || slots.vec.front().map(|obj| obj.idle_sequence) != Some(sequence)
+        {
+            return false;
+        }
+        let Ok(permit) = self.semaphore.try_acquire() else {
+            return false;
+        };
+        let mut inner = slots.vec.pop_front().unwrap();
+        slots.size -= 1;
+        drop(slots);
+        drop(permit);
+        self.manager.detach(&mut inner.obj);
+        drop(inner);
+        true
+    }
+
     fn return_object(&self, mut inner: ObjectInner<M>) {
         let _ = self.users.fetch_sub(1, Ordering::Relaxed);
         let mut slots = self.slots.lock().unwrap();
@@ -744,11 +822,18 @@ impl<M: Manager> PoolInner<M> {
                 self.semaphore.add_permits(1);
             }
         } else if slots.size <= slots.max_size {
+            let coordinator = self.coordinator.as_ref().and_then(Weak::upgrade);
+            if let Some(coordinator) = &coordinator {
+                inner.idle_sequence = coordinator.next_idle_sequence();
+            }
             slots.vec.push_back(inner);
             drop(slots);
             self.semaphore.add_permits(1);
             // A request waiting for global capacity can reuse this object instead.
             self.availability_changed.notify_waiters();
+            if let Some(coordinator) = coordinator {
+                coordinator.availability_changed.notify_waiters();
+            }
         } else {
             slots.size -= 1;
             drop(slots);

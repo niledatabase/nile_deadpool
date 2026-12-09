@@ -17,7 +17,7 @@ use super::{
 };
 
 #[derive(Debug, Default)]
-struct TestManager {
+pub(super) struct TestManager {
     live: Arc<AtomicUsize>,
     created: AtomicUsize,
     fail_create: AtomicBool,
@@ -26,7 +26,10 @@ struct TestManager {
 }
 
 #[derive(Debug)]
-struct Connection {
+pub(super) struct Connection {
+    id: usize,
+    db: u32,
+    role: Option<String>,
     live: Arc<AtomicUsize>,
 }
 
@@ -41,7 +44,7 @@ impl Manager for TestManager {
     type Error = &'static str;
     type LdbId = u32;
 
-    async fn create(&self, _: &u32, _: Option<&str>) -> Result<Connection, Self::Error> {
+    async fn create(&self, db: &u32, role: Option<&str>) -> Result<Connection, Self::Error> {
         let gate = self.create_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.acquire().await.unwrap().forget();
@@ -49,20 +52,29 @@ impl Manager for TestManager {
         if self.fail_create.swap(false, Ordering::SeqCst) {
             return Err("creation failed");
         }
-        let _ = self.created.fetch_add(1, Ordering::SeqCst);
+        let id = self.created.fetch_add(1, Ordering::SeqCst);
         let _ = self.live.fetch_add(1, Ordering::SeqCst);
         Ok(Connection {
+            id,
+            db: *db,
+            role: role.map(str::to_owned),
             live: self.live.clone(),
         })
     }
 
     async fn recycle(
         &self,
-        _: &mut Connection,
+        connection: &mut Connection,
         _: &Metrics,
-        _: &u32,
-        _: Option<&str>,
+        db: &u32,
+        role: Option<&str>,
     ) -> RecycleResult<Self::Error> {
+        assert_eq!(connection.db, *db, "recycle must not switch databases");
+        assert_eq!(
+            connection.role.as_deref(),
+            role,
+            "recycle must not switch roles"
+        );
         if self.fail_recycle.swap(false, Ordering::SeqCst) {
             Err(RecycleError::message("recycling failed"))
         } else {
@@ -71,7 +83,7 @@ impl Manager for TestManager {
     }
 }
 
-fn run(future: impl Future<Output = ()>) {
+pub(super) fn run(future: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -289,7 +301,7 @@ fn explicit_detachment_releases_capacity() {
 }
 
 #[test]
-fn metapool_shares_budget_with_generic_and_disconnected_pools() {
+fn metapool_shares_budget_with_named_and_disconnected_pools() {
     run(async {
         let pool = MetaPool::<TestManager>::builder(TestManager::default())
             .max_size(10)
@@ -312,7 +324,8 @@ fn metapool_shares_budget_with_generic_and_disconnected_pools() {
         let named = pool.get(&3, Some("reader")).await.unwrap();
         assert_eq!(pool.manager().live.load(Ordering::SeqCst), 10);
         drop(named);
-        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 9);
+        // Named connections are now retained for reuse.
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 10);
         drop(old);
         drop(current);
         drop(pool);
@@ -384,4 +397,243 @@ fn budget_wait_retries_recycling_when_an_idle_connection_returns() {
         assert_eq!(manager.created.load(Ordering::SeqCst), 1);
         assert_eq!(Object::metrics(&recycled).recycle_count, 1);
     });
+}
+
+fn metapool(size: usize) -> MetaPool<TestManager> {
+    MetaPool::builder(TestManager::default())
+        .max_size(size)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(Duration::ZERO))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn one_identity_can_use_the_entire_budget() {
+    run(async {
+        let pool = metapool(12);
+        let mut connections = Vec::new();
+        for _ in 0..12 {
+            connections.push(pool.get(&1, Some("reader")).await.unwrap());
+        }
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 12);
+        assert_wait_timeout(pool.get(&1, Some("reader")).await);
+        assert_wait_timeout(pool.get(&2, None).await);
+        drop(connections);
+        let mut replacements = Vec::new();
+        for _ in 0..12 {
+            replacements.push(pool.get(&2, None).await.unwrap());
+        }
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 12);
+    });
+}
+
+#[test]
+fn recycling_is_separated_by_database_and_role() {
+    run(async {
+        let pool = metapool(4);
+        let identities = [
+            (1, None),
+            (1, Some("reader")),
+            (1, Some("")),
+            (2, Some("reader")),
+        ];
+        let mut ids = Vec::new();
+        for (db, role) in identities {
+            let connection = pool.get(&db, role).await.unwrap();
+            ids.push(connection.id);
+        }
+        for ((db, role), id) in identities.into_iter().zip(ids) {
+            let connection = pool.get(&db, role).await.unwrap();
+            assert_eq!(connection.id, id);
+            assert_eq!(Object::metrics(&connection).recycle_count, 1);
+        }
+        assert_eq!(pool.manager().created.load(Ordering::SeqCst), 4);
+    });
+}
+
+#[test]
+fn reclamation_uses_return_order_and_leaves_busy_connections_alone() {
+    run(async {
+        let pool = metapool(3);
+        let oldest_created = pool.get(&1, None).await.unwrap();
+        let newer_created = pool.get(&2, None).await.unwrap();
+        let busy = pool.get(&3, None).await.unwrap();
+        // The second connection becomes idle first, so it is the reclamation victim.
+        drop(newer_created);
+        let kept_id = oldest_created.id;
+        drop(oldest_created);
+        let replacement = pool.get(&4, Some("reader")).await.unwrap();
+        let kept = pool.get(&1, None).await.unwrap();
+        assert_eq!(kept.id, kept_id);
+        assert_eq!(busy.db, 3);
+        assert_eq!(replacement.db, 4);
+        assert_eq!(pool.manager().created.load(Ordering::SeqCst), 4);
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn pressure_between_roles_reclaims_idle_connections() {
+    run(async {
+        let pool = metapool(1);
+        drop(pool.get(&1, Some("admin")).await.unwrap());
+        let reader = pool.get(&1, Some("reader")).await.unwrap();
+        assert_eq!(reader.role.as_deref(), Some("reader"));
+        assert_eq!(pool.manager().created.load(Ordering::SeqCst), 2);
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn waiting_identity_reclaims_a_connection_returned_by_another_identity() {
+    run(async {
+        let pool = MetaPool::<TestManager>::builder(TestManager::default())
+            .max_size(1)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .unwrap();
+        let first = pool.get(&1, None).await.unwrap();
+        let mut second = Box::pin(pool.get(&2, Some("reader")));
+        assert_pending(second.as_mut()).await;
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("idle returns must wake other identities")
+            .unwrap();
+        assert_eq!(second.db, 2);
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn disconnect_removes_all_roles_and_closes_waiting_requests() {
+    run(async {
+        let pool = MetaPool::<TestManager>::builder(TestManager::default())
+            .max_size(2)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .unwrap();
+        let admin = pool.get(&1, Some("admin")).await.unwrap();
+        let reader = pool.get(&1, Some("reader")).await.unwrap();
+        let mut waiting = Box::pin(pool.get(&1, Some("reader")));
+        assert_pending(waiting.as_mut()).await;
+        pool.disconnect_ldb(&1).await;
+        assert!(matches!(waiting.await, Err(PoolError::Closed)));
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 2);
+        drop(admin);
+        drop(reader);
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 0);
+        drop(pool.get(&1, Some("reader")).await.unwrap());
+        drop(pool.get(&1, Some("admin")).await.unwrap());
+        pool.disconnect_ldb(&1).await;
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn small_and_zero_capacities_respect_the_budget() {
+    run(async {
+        assert_wait_timeout(metapool(0).get(&1, None).await);
+        for size in [1, 2] {
+            let pool = metapool(size);
+            let mut connections = Vec::new();
+            for _ in 0..size {
+                connections.push(pool.get(&1, Some("reader")).await.unwrap());
+            }
+            assert_wait_timeout(pool.get(&2, None).await);
+            drop(connections);
+            assert!(pool.get(&2, None).await.is_ok());
+        }
+    });
+}
+
+#[test]
+fn failed_or_cancelled_requests_do_not_strand_other_identities() {
+    run(async {
+        let pool = MetaPool::<TestManager>::builder(TestManager::default())
+            .max_size(1)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .unwrap();
+        let first = pool.get(&1, None).await.unwrap();
+        let mut cancelled = Box::pin(pool.get(&2, Some("reader")));
+        assert_pending(cancelled.as_mut()).await;
+        drop(cancelled);
+        let mut next = Box::pin(pool.get(&3, None));
+        assert_pending(next.as_mut()).await;
+        drop(first);
+        let next = tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(next);
+        pool.manager().fail_create.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            pool.get(&4, None).await,
+            Err(PoolError::Backend(_))
+        ));
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 0);
+        assert!(pool.get(&5, None).await.is_ok());
+    });
+}
+
+#[test]
+fn metapool_wait_timeout_is_preserved_under_pressure() {
+    run(async {
+        let pool = MetaPool::<TestManager>::builder(TestManager::default())
+            .max_size(1)
+            .runtime(Runtime::Tokio1)
+            .wait_timeout(Some(Duration::from_millis(5)))
+            .build()
+            .unwrap();
+        let _first = pool.get(&1, None).await.unwrap();
+        let mut waiting = Box::pin(pool.get(&2, Some("reader")));
+        assert_pending(waiting.as_mut()).await;
+        assert_wait_timeout(
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap(),
+        );
+    });
+}
+
+#[test]
+fn concurrent_identity_churn_keeps_connections_separate_and_bounded() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let pool = Arc::new(
+                MetaPool::<TestManager>::builder(TestManager::default())
+                    .max_size(3)
+                    .runtime(Runtime::Tokio1)
+                    .build()
+                    .unwrap(),
+            );
+            let mut tasks = Vec::new();
+            for i in 0..20 {
+                let pool = pool.clone();
+                tasks.push(tokio::spawn(async move {
+                    let role = if i % 2 == 0 { None } else { Some("reader") };
+                    for _ in 0..25 {
+                        let connection = pool.get(&(i % 3), role).await.unwrap();
+                        assert_eq!(connection.db, i % 3);
+                        assert_eq!(connection.role.as_deref(), role);
+                        assert!(pool.manager().live.load(Ordering::SeqCst) <= 3);
+                        tokio::task::yield_now().await;
+                        drop(connection);
+                    }
+                }));
+            }
+            for task in tasks {
+                tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(pool.manager().live.load(Ordering::SeqCst) <= 3);
+        });
 }

@@ -1,4 +1,9 @@
-use std::{fmt, marker::PhantomData, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    marker::PhantomData,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use tokio::sync::Semaphore;
 
@@ -6,6 +11,7 @@ use crate::Runtime;
 
 use super::{
     hooks::{Hook, Hooks},
+    metapool::MetaPoolInner,
     Manager, Object, Pool, PoolConfig, QueueMode, Timeouts,
 };
 
@@ -50,6 +56,7 @@ where
     pub(crate) runtime: Option<Runtime>,
     pub(crate) hooks: Hooks<M>,
     pub(crate) connection_budget: Option<Arc<Semaphore>>,
+    pub(super) coordinator: Option<Weak<MetaPoolInner<M>>>,
     _wrapper: PhantomData<fn() -> W>,
 }
 
@@ -82,6 +89,7 @@ where
             runtime: None,
             hooks: Hooks::default(),
             connection_budget: None,
+            coordinator: None,
             _wrapper: PhantomData,
         }
     }
