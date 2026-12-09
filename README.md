@@ -37,6 +37,16 @@ removed pools all count toward the global limit. Explicitly detached connections
 leave pool accounting; backend disconnection may complete asynchronously after
 an object is dropped. `disconnect_ldb()` removes all roles for the database.
 
+`MetaPool::status()` reports reserved and free global capacity, idle connections,
+queued requests by database, and connection and user counts for each database/role
+pair. The cumulative `reclaimed` counter counts idle connections evicted for another
+identity; it excludes explicit disconnection and recycling failures. Compare its
+change over time to see how often demand moves capacity between identities.
+The snapshot is observational: fields can change while it is collected. Identity
+rows cover registered pools, while global capacity also counts creation in progress
+and connections still held from removed pools. Queue counts exclude backend work;
+identity `users` includes both pending requests and checked-out objects.
+
 Changes are also done on `managed::Pool`.  The `Manager` trait has a new
 associated type:
 

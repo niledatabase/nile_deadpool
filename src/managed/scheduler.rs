@@ -38,6 +38,15 @@ impl<L: Clone + Eq + Hash> Scheduler<L> {
         }
     }
 
+    pub(super) fn queue_lengths(&self) -> Vec<(L, usize)> {
+        let state = self.state.lock().unwrap();
+        state
+            .ring
+            .iter()
+            .map(|database| (database.clone(), state.queues[database].len()))
+            .collect()
+    }
+
     pub(super) fn enqueue(self: &Arc<Self>, database: L) -> Request<L> {
         let mut request = Request {
             scheduler: self.clone(),

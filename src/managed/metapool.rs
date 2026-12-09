@@ -18,6 +18,58 @@ use super::{
 
 type PoolKey<L> = (L, Option<String>);
 
+/// An observational snapshot of a [`MetaPool`].
+///
+/// Fields are sampled separately and may change during collection. Identity rows
+/// cover registered pools only; allocated capacity also includes removed pools
+/// whose connections are still in use. Row order is unspecified.
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct MetaPoolStatus<L> {
+    /// Maximum shared connection capacity.
+    pub max_size: usize,
+    /// Reserved capacity, including creation in progress and removed pools.
+    pub allocated: usize,
+    /// Unreserved capacity. Idle connections still occupy capacity.
+    pub available: usize,
+    /// Idle connections in registered pools.
+    pub idle: usize,
+    /// Requests awaiting admission or capacity, excluding backend work.
+    pub waiting: usize,
+    /// Idle connections reclaimed for other identities since construction.
+    /// Disconnection and failed recycling do not increment this counter.
+    pub reclaimed: u64,
+    /// Usage for each registered database and role pair.
+    pub identities: Vec<MetaPoolIdentityStatus<L>>,
+    /// Queued requests per database, in admission order. Roles share a queue.
+    pub database_queues: Vec<MetaPoolDatabaseQueueStatus<L>>,
+}
+
+/// Usage for one registered database and role pair.
+#[derive(Clone, Debug)]
+pub struct MetaPoolIdentityStatus<L> {
+    /// Logical database identifier.
+    pub ldb_id: L,
+    /// Explicit role, or the configured default role for `None`.
+    pub rolname: Option<String>,
+    /// Established connections, including recycling but excluding creation.
+    pub size: usize,
+    /// Connections immediately available for reuse by this identity.
+    pub idle: usize,
+    /// Outstanding checkout requests plus checked-out objects.
+    /// Includes waiting, creation and recycling; this is not a connection count.
+    pub users: usize,
+}
+
+/// Requests waiting for a database's admission or connection capacity.
+#[derive(Clone, Debug)]
+pub struct MetaPoolDatabaseQueueStatus<L> {
+    /// Logical database identifier.
+    pub ldb_id: L,
+    /// Queued requests across all roles, excluding creation and recycling.
+    pub waiting: usize,
+}
+
 /// Pools connections by database and role using a shared connection budget.
 ///
 /// Any identity can use all available capacity. When the budget is full, an idle
@@ -46,6 +98,7 @@ pub(super) struct MetaPoolInner<M: Manager> {
     connection_budget: Arc<Semaphore>,
     pub(super) availability_changed: Arc<Notify>,
     idle_sequence: AtomicU64,
+    reclaimed: AtomicU64,
     scheduler: Arc<Scheduler<M::LdbId>>,
 }
 
@@ -74,7 +127,12 @@ impl<M: Manager> MetaPoolInner<M> {
                 })
                 .min_by_key(|(sequence, _)| *sequence)
         };
-        candidate.map_or(false, |(sequence, pool)| pool.inner.reclaim_idle(sequence))
+        let reclaimed =
+            candidate.map_or(false, |(sequence, pool)| pool.inner.reclaim_idle(sequence));
+        if reclaimed {
+            let _ = self.reclaimed.fetch_add(1, Ordering::Relaxed);
+        }
+        reclaimed
     }
 }
 
@@ -97,6 +155,7 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
                 pools: Mutex::new(HashMap::new()),
                 availability_changed,
                 idle_sequence: AtomicU64::new(0),
+                reclaimed: AtomicU64::new(0),
                 scheduler,
             }),
             _wrapper: PhantomData,
@@ -107,6 +166,49 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
     #[must_use]
     pub fn manager(&self) -> &M {
         &self.inner.manager
+    }
+
+    /// Samples capacity, identity usage and database queues without backend calls.
+    ///
+    /// This is an observational snapshot, not a reservation or a consistent view
+    /// across all pools. See [`MetaPoolStatus`] for accounting boundaries.
+    #[must_use]
+    pub fn status(&self) -> MetaPoolStatus<M::LdbId> {
+        let identities: Vec<_> = self
+            .inner
+            .pools
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|((ldb_id, rolname), pool)| {
+                let slots = pool.inner.slots.lock().unwrap();
+                MetaPoolIdentityStatus {
+                    ldb_id: ldb_id.clone(),
+                    rolname: rolname.clone(),
+                    size: slots.size,
+                    idle: slots.vec.len(),
+                    users: pool.inner.users.load(Ordering::Relaxed),
+                }
+            })
+            .collect();
+        let database_queues: Vec<_> = self
+            .inner
+            .scheduler
+            .queue_lengths()
+            .into_iter()
+            .map(|(ldb_id, waiting)| MetaPoolDatabaseQueueStatus { ldb_id, waiting })
+            .collect();
+        let available = self.inner.connection_budget.available_permits();
+        MetaPoolStatus {
+            max_size: self.inner.config.max_size,
+            allocated: self.inner.config.max_size - available,
+            available,
+            idle: identities.iter().map(|identity| identity.idle).sum(),
+            waiting: database_queues.iter().map(|queue| queue.waiting).sum(),
+            reclaimed: self.inner.reclaimed.load(Ordering::Relaxed),
+            identities,
+            database_queues,
+        }
     }
 
     /// Gets a connection for exactly this database and role.

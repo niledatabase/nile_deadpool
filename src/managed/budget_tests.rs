@@ -831,3 +831,125 @@ fn disconnect_wakes_requests_waiting_for_their_scheduling_turn() {
         assert!(first.await.is_ok());
     });
 }
+
+#[test]
+fn metapool_status_tracks_identity_reuse_and_reclamation() {
+    run(async {
+        let pool = waiting_metapool(2);
+        let empty = pool.status();
+        assert_eq!(
+            (empty.max_size, empty.allocated, empty.available),
+            (2, 0, 2)
+        );
+        assert!(empty.identities.is_empty());
+        let default = pool.get(&1, None).await.unwrap();
+        let named = pool.get(&1, Some("reader")).await.unwrap();
+        drop(default);
+        let status = pool.status();
+        assert_eq!((status.allocated, status.available, status.idle), (2, 0, 1));
+        assert_eq!(status.identities.len(), 2);
+        for identity in status.identities {
+            assert_eq!(identity.ldb_id, 1);
+            assert_eq!(identity.size, 1);
+            if identity.rolname.is_none() {
+                assert_eq!((identity.idle, identity.users), (1, 0));
+            } else {
+                assert_eq!(identity.rolname.as_deref(), Some("reader"));
+                assert_eq!((identity.idle, identity.users), (0, 1));
+            }
+        }
+        drop(pool.get(&1, None).await.unwrap());
+        assert_eq!(pool.status().reclaimed, 0);
+        let other = pool.get(&2, None).await.unwrap();
+        assert_eq!(pool.status().reclaimed, 1);
+        drop(named);
+        drop(other);
+        pool.disconnect_ldb(&1).await;
+        pool.disconnect_ldb(&2).await;
+        let status = pool.status();
+        assert_eq!((status.allocated, status.available, status.idle), (0, 2, 0));
+        assert_eq!(status.reclaimed, 1);
+        assert!(status.identities.is_empty());
+    });
+}
+
+#[test]
+fn metapool_status_counts_creation_and_removed_pool_capacity() {
+    run(async {
+        let pool = waiting_metapool(1);
+        *pool.manager().create_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+        let mut creating = Box::pin(pool.get(&1, None));
+        assert_pending(creating.as_mut()).await;
+        let status = pool.status();
+        assert_eq!((status.allocated, status.idle, status.waiting), (1, 0, 0));
+        assert_eq!(
+            (status.identities[0].size, status.identities[0].users),
+            (0, 1)
+        );
+        drop(creating);
+        assert_eq!(pool.status().allocated, 0);
+        *pool.manager().create_gate.lock().unwrap() = None;
+        let held = pool.get(&1, None).await.unwrap();
+        pool.disconnect_ldb(&1).await;
+        let status = pool.status();
+        assert!(status.identities.is_empty());
+        assert_eq!((status.allocated, status.available), (1, 0));
+        drop(held);
+        assert_eq!(pool.status().allocated, 0);
+    });
+}
+
+#[test]
+fn metapool_status_counts_database_queues_and_cancellation() {
+    run(async {
+        let pool = waiting_metapool(1);
+        let held = pool.get(&0, None).await.unwrap();
+        let mut a = Box::pin(pool.get(&1, None));
+        let mut a_role = Box::pin(pool.get(&1, Some("reader")));
+        let mut b = Box::pin(pool.get(&2, None));
+        assert_pending(a.as_mut()).await;
+        assert_pending(a_role.as_mut()).await;
+        assert_pending(b.as_mut()).await;
+        let status = pool.status();
+        assert_eq!(status.waiting, 3);
+        let queues: Vec<_> = status
+            .database_queues
+            .iter()
+            .map(|q| (q.ldb_id, q.waiting))
+            .collect();
+        assert_eq!(queues, [(1, 2), (2, 1)]);
+        assert_eq!(status.identities.iter().map(|i| i.users).sum::<usize>(), 4);
+        drop(a);
+        assert_eq!(pool.status().waiting, 2);
+        drop(a_role);
+        assert_eq!(pool.status().database_queues[0].ldb_id, 2);
+        drop(b);
+        assert_eq!(pool.status().waiting, 0);
+        assert!(pool.status().database_queues.is_empty());
+        drop(held);
+    });
+}
+
+#[test]
+fn metapool_status_excludes_backend_recycling_from_queues_and_evictions() {
+    run(async {
+        let pool = waiting_metapool(1);
+        drop(pool.get(&1, None).await.unwrap());
+        *pool.manager().recycle_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+        let mut recycling = Box::pin(pool.get(&1, None));
+        assert_pending(recycling.as_mut()).await;
+        let status = pool.status();
+        assert_eq!((status.allocated, status.idle, status.waiting), (1, 0, 0));
+        assert_eq!(
+            (status.identities[0].size, status.identities[0].users),
+            (1, 1)
+        );
+        drop(recycling);
+        assert_eq!(pool.status().allocated, 0);
+        *pool.manager().recycle_gate.lock().unwrap() = None;
+        drop(pool.get(&1, None).await.unwrap());
+        pool.manager().fail_recycle.store(true, Ordering::SeqCst);
+        drop(pool.get(&1, None).await.unwrap());
+        assert_eq!(pool.status().reclaimed, 0);
+    });
+}

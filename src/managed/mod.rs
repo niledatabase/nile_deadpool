@@ -88,7 +88,7 @@ pub use self::{
     config::{CreatePoolError, PoolConfig, QueueMode, Timeouts},
     errors::{PoolError, RecycleError, TimeoutType},
     hooks::{Hook, HookError, HookFuture, HookResult},
-    metapool::MetaPool,
+    metapool::{MetaPool, MetaPoolDatabaseQueueStatus, MetaPoolIdentityStatus, MetaPoolStatus},
     metrics::Metrics,
 };
 
