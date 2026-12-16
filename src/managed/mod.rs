@@ -766,6 +766,7 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         self.inner.availability_changed.notify_waiters();
         if let Some(coordinator) = self.inner.coordinator.as_ref().and_then(Weak::upgrade) {
             coordinator.availability_changed.notify_waiters();
+            coordinator.scheduler.wake_all();
         }
     }
 

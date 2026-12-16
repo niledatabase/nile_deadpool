@@ -833,6 +833,34 @@ fn disconnect_wakes_requests_waiting_for_their_scheduling_turn() {
 }
 
 #[test]
+fn disconnect_wakes_a_request_queued_in_another_task() {
+    run(async {
+        let pool = Arc::new(waiting_metapool(1));
+        let holder = pool.get(&0, None).await.unwrap();
+        let mut first = Box::pin(pool.get(&1, None));
+        assert_pending(first.as_mut()).await;
+        // Only a wake-up can finish this task: nothing else polls it again.
+        let queued = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.get(&2, None).await.map(drop) }
+        });
+        while pool.status().waiting < 2 {
+            tokio::task::yield_now().await;
+        }
+        pool.disconnect_ldb(&2).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), queued)
+                .await
+                .expect("the queued request was never woken")
+                .unwrap(),
+            Err(PoolError::Closed)
+        ));
+        drop(holder);
+        assert!(first.await.is_ok());
+    });
+}
+
+#[test]
 fn metapool_status_tracks_identity_reuse_and_reclamation() {
     run(async {
         let pool = waiting_metapool(2);

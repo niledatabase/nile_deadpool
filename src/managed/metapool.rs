@@ -99,7 +99,7 @@ pub(super) struct MetaPoolInner<M: Manager> {
     pub(super) availability_changed: Arc<Notify>,
     idle_sequence: AtomicU64,
     reclaimed: AtomicU64,
-    scheduler: Arc<Scheduler<M::LdbId>>,
+    pub(super) scheduler: Arc<Scheduler<M::LdbId>>,
 }
 
 impl<M: Manager> MetaPoolInner<M> {
@@ -145,7 +145,7 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
     pub(crate) fn from_builder(builder: MetaPoolBuilder<M, W>) -> Result<Self, BuildError> {
         let runtime = builder.runtime.ok_or(BuildError::NoRuntimeSpecified)?;
         let availability_changed = Arc::new(Notify::new());
-        let scheduler = Arc::new(Scheduler::new(availability_changed.clone()));
+        let scheduler = Arc::new(Scheduler::new());
         Ok(Self {
             inner: Arc::new(MetaPoolInner {
                 manager: builder.manager,
