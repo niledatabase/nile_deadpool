@@ -12,8 +12,8 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 use super::{
-    scheduler::Scheduler, BuildError, Manager, Object, Pool, PoolConfig, PoolError, PoolInner,
-    Runtime, Timeouts,
+    scheduler::Scheduler, BuildError, Manager, Object, Pool, PoolBuilder, PoolConfig, PoolError,
+    PoolInner, Runtime, Timeouts,
 };
 
 type PoolKey<L> = (L, Option<String>);
@@ -234,9 +234,9 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
             pools
                 .entry(key)
                 .or_insert_with(|| {
-                    let mut builder = Pool::builder(self.inner.manager.clone())
-                        .config(self.inner.config)
-                        .runtime(self.inner.runtime);
+                    let mut builder =
+                        PoolBuilder::with_config(self.inner.manager.clone(), self.inner.config)
+                            .runtime(self.inner.runtime);
                     builder.connection_budget = Some(self.inner.connection_budget.clone());
                     builder.coordinator = Some(Arc::downgrade(&self.inner));
                     // The runtime was validated when the MetaPool was built.

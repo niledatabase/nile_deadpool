@@ -83,9 +83,15 @@ where
     W: From<Object<M>>,
 {
     pub(crate) fn new(manager: Arc<M>) -> Self {
+        Self::with_config(manager, PoolConfig::default())
+    }
+
+    // MetaPool creates identity pools on demand with its own configuration. The default
+    // configuration reads /proc/cpuinfo for the CPU count, which is costly that often.
+    pub(crate) fn with_config(manager: Arc<M>, config: PoolConfig) -> Self {
         Self {
             manager,
-            config: PoolConfig::default(),
+            config,
             runtime: None,
             hooks: Hooks::default(),
             connection_budget: None,
