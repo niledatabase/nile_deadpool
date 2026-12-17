@@ -749,6 +749,32 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         }
     }
 
+    // A burst grows a pool, and its idle connections would otherwise keep the shared budget from
+    // other identities until a swap reclaims them. Oldest idle connections go first, so the one
+    // kept is the most recently used.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn trim_idle(&self, spare_idle: Duration, last_idle: Duration) -> Vec<M::Type> {
+        let mut removed = Vec::new();
+        let mut guard = self.inner.slots.lock().unwrap();
+        let mut i = 0;
+        while i < guard.vec.len() {
+            let limit = if guard.size - removed.len() == 1 {
+                last_idle
+            } else {
+                spare_idle
+            };
+            if guard.vec[i].metrics.last_used() < limit {
+                i += 1;
+            } else {
+                let mut obj = guard.vec.remove(i).unwrap();
+                self.manager().detach(&mut obj.obj);
+                removed.push(obj.obj);
+            }
+        }
+        guard.size -= removed.len();
+        removed
+    }
+
     /// Get current timeout configuration
     pub fn timeouts(&self) -> Timeouts {
         self.inner.config.timeouts

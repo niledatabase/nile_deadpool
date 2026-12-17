@@ -861,6 +861,71 @@ fn disconnect_wakes_a_request_queued_in_another_task() {
 }
 
 #[test]
+fn trim_closes_spare_idle_connections_and_keeps_the_last() {
+    run(async {
+        let pool = metapool(4);
+        let first = pool.get(&1, None).await.unwrap();
+        let second = pool.get(&1, None).await.unwrap();
+        let third = pool.get(&1, None).await.unwrap();
+        drop((first, second, third));
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 3);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // A burst left this identity three connections; two of them sat idle long enough.
+        assert_eq!(
+            pool.trim_idle(Duration::from_millis(20), Duration::from_secs(60)),
+            2
+        );
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.status().available, 3);
+        // The kept connection serves the identity's next request.
+        drop(pool.get(&1, None).await.unwrap());
+        assert_eq!(pool.manager().created.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn trim_closes_the_last_connection_only_after_its_longer_idle_time() {
+    run(async {
+        let pool = metapool(2);
+        drop(pool.get(&1, None).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(
+            pool.trim_idle(Duration::from_millis(20), Duration::from_secs(60)),
+            0,
+            "an identity's last connection must outlast the spare idle time"
+        );
+        assert_eq!(
+            pool.trim_idle(Duration::from_millis(20), Duration::from_millis(20)),
+            1
+        );
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.status().available, 2);
+    });
+}
+
+#[test]
+fn trim_leaves_checked_out_and_recently_used_connections_alone() {
+    run(async {
+        let pool = metapool(3);
+        let held = pool.get(&1, None).await.unwrap();
+        drop(pool.get(&1, None).await.unwrap());
+        drop(pool.get(&2, None).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Identity 1's idle connection is spare (its other one is checked out); identity 2's
+        // only connection was used too recently to close.
+        assert_eq!(
+            pool.trim_idle(Duration::from_millis(20), Duration::from_secs(60)),
+            1
+        );
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 2);
+        drop(held);
+    });
+}
+
+#[test]
 fn metapool_status_tracks_identity_reuse_and_reclamation() {
     run(async {
         let pool = waiting_metapool(2);

@@ -250,6 +250,19 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
             .map(W::from)
     }
 
+    /// Closes connections left idle for `spare_idle`, keeping each database and role's last
+    /// connection until it has been idle for `last_idle`. Returns how many it closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn trim_idle(&self, spare_idle: Duration, last_idle: Duration) -> usize {
+        let pools: Vec<_> = self.inner.pools.lock().unwrap().values().cloned().collect();
+        // The connections close when `removed` drops, after every lock is released.
+        let removed: Vec<_> = pools
+            .iter()
+            .flat_map(|pool| pool.trim_idle(spare_idle, last_idle))
+            .collect();
+        removed.len()
+    }
+
     /// Removes every role pool for the database.
     ///
     /// Idle connections are dropped immediately; checked-out connections are
