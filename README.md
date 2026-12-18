@@ -10,15 +10,42 @@ recycled connection will be for the same database as the one requested.  The
 list of databases is entirely dynamic, and it's not necessary to reserve a
 fixed amount of connections on each database.
 
-The `MetaPool` is mostly a combination of:
+`MetaPool` keeps separate reusable pools for each `(ldb_id, rolname)` pair.
+An explicit role and the configured default role (`None`) are separate identities.
+The manager creates connections for that identity; recycling is only called with
+the same database and role, so it never needs to switch either one.
 
-- a `moka::future::Cache<LdbId, managed::Pool>` for the most popuplar/active
-  ldbs
-- a single "generic" `managed::Pool` for non cached ldbs, where the connections
-  are never reused
+All identities share a connection budget. Any identity can use all available
+capacity. When the budget is full, the oldest available idle connection from
+another identity is closed to make room. Connections in use are never reclaimed.
+There is no fixed reservation per database or role, and empty groups are removed
+as requests arrive. Idle connections are kept for reuse until capacity is needed;
+there is no background idle expiry in this implementation.
 
-`MetaPool` does a best effort to not use more than the configured number of
-connection globally, but may temporarily do.
+Waiting requests take turns by database, with FIFO ordering within each database.
+Roles share the database's turn instead of receiving additional scheduling priority.
+Each turn reserves a reusable connection or capacity to create one, then releases
+scheduling to the next database before creation or recycling runs. This orders
+admission, not completion. A failed recycle rejoins the queue for another turn.
+Cancellation, wait timeouts and database disconnection remove pending requests.
+The wait timeout covers scheduling and capacity acquisition together; creation and
+recycling use their own configured timeouts. Direct use of an ordinary `Pool`
+does not participate in MetaPool's database scheduling.
+
+Idle connections, connections being created, and checked-out connections from
+removed pools all count toward the global limit. Explicitly detached connections
+leave pool accounting; backend disconnection may complete asynchronously after
+an object is dropped. `disconnect_ldb()` removes all roles for the database.
+
+`MetaPool::status()` reports reserved and free global capacity, idle connections,
+queued requests by database, and connection and user counts for each database/role
+pair. The cumulative `reclaimed` counter counts idle connections evicted for another
+identity; it excludes explicit disconnection and recycling failures. Compare its
+change over time to see how often demand moves capacity between identities.
+The snapshot is observational: fields can change while it is collected. Identity
+rows cover registered pools, while global capacity also counts creation in progress
+and connections still held from removed pools. Queue counts exclude backend work;
+identity `users` includes both pending requests and checked-out objects.
 
 Changes are also done on `managed::Pool`.  The `Manager` trait has a new
 associated type:
@@ -35,6 +62,7 @@ which is used in 2 of the trait functions:
     fn create(
         &self,
         ldb_id: &Self::LdbId,
+        rolname: Option<&str>,
     ) -> impl Future<Output = Result<Self::Type, Self::Error>> + Send;
 
     /// Tries to recycle an instance of [`Manager::Type`].
@@ -46,6 +74,8 @@ which is used in 2 of the trait functions:
         &self,
         obj: &mut Self::Type,
         metrics: &Metrics,
+        ldb_id: &Self::LdbId,
+        rolname: Option<&str>,
     ) -> impl Future<Output = RecycleResult<Self::Error>> + Send;
 ```
 
@@ -56,7 +86,8 @@ Finally, the `managed::config::QueueMode` has a new variant:
     None,
 ```
 
-It's used inter
+With `QueueMode::None`, connections still share the global budget but are
+destroyed on return instead of retained for reuse.
 
 ## Deadpool
 

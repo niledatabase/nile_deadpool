@@ -1,230 +1,280 @@
-use std::{fmt, marker::PhantomData, sync::Arc, time::Duration};
-
-use moka::future::Cache;
-
-use super::{
-    BuildError, Manager, Object, Pool, PoolConfig, PoolError, QueueMode, Runtime, Timeouts,
+use std::{
+    collections::HashMap,
+    fmt,
+    marker::PhantomData,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
-/// Ratio of the maximum number of connection to use for the generic pool
-const GENERIC_POOL_RATIO: f64 = 0.4;
-/// Guesstimate of the average pool size for the meta pool
-const META_POOL_AVG_SIZE: u64 = 5;
+use tokio::sync::{Notify, Semaphore};
 
-/// Meta pool.
+use super::{
+    scheduler::Scheduler, BuildError, Manager, Object, Pool, PoolConfig, PoolError, PoolInner,
+    Runtime, Timeouts,
+};
+
+type PoolKey<L> = (L, Option<String>);
+
+/// An observational snapshot of a [`MetaPool`].
 ///
-/// Wraps some logic on top of a plain `Pool` to handle a limited number of per-ldbid pools, which
-/// the expected reuse and recycling logic, and never reused connections for everything else.
+/// Fields are sampled separately and may change during collection. Identity rows
+/// cover registered pools only; allocated capacity also includes removed pools
+/// whose connections are still in use. Row order is unspecified.
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct MetaPoolStatus<L> {
+    /// Maximum shared connection capacity.
+    pub max_size: usize,
+    /// Reserved capacity, including creation in progress and removed pools.
+    pub allocated: usize,
+    /// Unreserved capacity. Idle connections still occupy capacity.
+    pub available: usize,
+    /// Idle connections in registered pools.
+    pub idle: usize,
+    /// Requests awaiting admission or capacity, excluding backend work.
+    pub waiting: usize,
+    /// Idle connections reclaimed for other identities since construction.
+    /// Disconnection and failed recycling do not increment this counter.
+    pub reclaimed: u64,
+    /// Usage for each registered database and role pair.
+    pub identities: Vec<MetaPoolIdentityStatus<L>>,
+    /// Queued requests per database, in admission order. Roles share a queue.
+    pub database_queues: Vec<MetaPoolDatabaseQueueStatus<L>>,
+}
+
+/// Usage for one registered database and role pair.
+#[derive(Clone, Debug)]
+pub struct MetaPoolIdentityStatus<L> {
+    /// Logical database identifier.
+    pub ldb_id: L,
+    /// Explicit role, or the configured default role for `None`.
+    pub rolname: Option<String>,
+    /// Established connections, including recycling but excluding creation.
+    pub size: usize,
+    /// Connections immediately available for reuse by this identity.
+    pub idle: usize,
+    /// Outstanding checkout requests plus checked-out objects.
+    /// Includes waiting, creation and recycling; this is not a connection count.
+    pub users: usize,
+}
+
+/// Requests waiting for a database's admission or connection capacity.
+#[derive(Clone, Debug)]
+pub struct MetaPoolDatabaseQueueStatus<L> {
+    /// Logical database identifier.
+    pub ldb_id: L,
+    /// Queued requests across all roles, excluding creation and recycling.
+    pub waiting: usize,
+}
+
+/// Pools connections by database and role using a shared connection budget.
 ///
-/// Note that this does NOT guarantee that the provided maximum pool size will never be reached.
-/// When a per-ldb pool is discarded the pooled connection still attached to it will continue to
-/// live and won't be accounted for in the global maximum size.  They will eventually be destroyed
-/// so the extra connection count is only temporary.
+/// Any identity can use all available capacity. When the budget is full, an idle
+/// connection from another identity can be destroyed to make room. Connections
+/// currently in use are never reclaimed. Named roles and the default role are
+/// distinct identities; recycling never requires switching database or role.
+///
+/// Waiting requests are admitted in FIFO order within each database and round-robin
+/// order across databases. Roles share their database's turn. A turn ends once a
+/// connection or creation capacity is reserved, before backend work begins; completion
+/// order can differ. Failed recycling rejoins the queue for a new turn.
+///
+/// Idle connections, creation in progress, and connections checked out from removed
+/// pools count toward the limit. Explicitly detached objects leave pool accounting.
+/// Backend disconnection may finish asynchronously after an object is dropped.
 pub struct MetaPool<M: Manager, W: From<Object<M>> = Object<M>> {
-    runtime: Option<Runtime>,
+    inner: Arc<MetaPoolInner<M>>,
+    _wrapper: PhantomData<fn() -> W>,
+}
+
+pub(super) struct MetaPoolInner<M: Manager> {
     manager: Arc<M>,
-    timeouts: Timeouts,
-    queue_mode: QueueMode,
-    meta: Cache<M::LdbId, Arc<Pool<M, W>>>,
-    generic: Pool<M, W>,
+    config: PoolConfig,
+    runtime: Runtime,
+    pools: Mutex<HashMap<PoolKey<M::LdbId>, Pool<M>>>,
+    connection_budget: Arc<Semaphore>,
+    pub(super) availability_changed: Arc<Notify>,
+    idle_sequence: AtomicU64,
+    reclaimed: AtomicU64,
+    scheduler: Arc<Scheduler<M::LdbId>>,
+}
+
+impl<M: Manager> MetaPoolInner<M> {
+    pub(super) fn next_idle_sequence(&self) -> u64 {
+        self.idle_sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    // Reclaim one oldest idle connection for the admitted request, even if the
+    // donor has queued requests. The scheduler decides which database gets the
+    // next connection. Release registry locks before invoking the manager.
+    pub(super) fn reclaim_idle(&self, requester: &Arc<PoolInner<M>>) -> bool {
+        let candidate = {
+            let pools = self.pools.lock().unwrap();
+            pools
+                .values()
+                .filter_map(|pool| {
+                    if Arc::ptr_eq(&pool.inner, requester) {
+                        return None;
+                    }
+                    let slots = pool.inner.slots.lock().unwrap();
+                    slots
+                        .vec
+                        .front()
+                        .map(|obj| (obj.idle_sequence, pool.clone()))
+                })
+                .min_by_key(|(sequence, _)| *sequence)
+        };
+        let reclaimed =
+            candidate.map_or(false, |(sequence, pool)| pool.inner.reclaim_idle(sequence));
+        if reclaimed {
+            let _ = self.reclaimed.fetch_add(1, Ordering::Relaxed);
+        }
+        reclaimed
+    }
 }
 
 impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
     /// Instantiates a builder for a new [`MetaPool`].
-    ///
-    /// This is the only way to create a [`MetaPool`] instance.
     pub fn builder(manager: M) -> MetaPoolBuilder<M, W> {
         MetaPoolBuilder::new(Arc::new(manager))
     }
 
     pub(crate) fn from_builder(builder: MetaPoolBuilder<M, W>) -> Result<Self, BuildError> {
-        // Naive heuristics on how to use the given number of connections we were provided:
-        //
-        // - use 40% of the connections for the generic pool, ie one-shot connections that are
-        //   immediately destroyed rather than pooled back and recycled
-        // - use the rest of the connections for the meta pool.  We assume an average of 5
-        //   connections per cached ldb.
-        //
-        // Positive capacities need at least one generic connection, even without cached pools.
-        //
-        // FIXME implement some dynamic pool size heuristics to allow popular pools to be bigger
-        // than others, and eventually shrink down if needed.
-        let generic_size = if builder.config.max_size == 0 {
-            0
-        } else {
-            (((builder.config.max_size as f64) * GENERIC_POOL_RATIO) as usize).max(1)
-        };
-        let num_cached_ldb = (builder.config.max_size - generic_size) as u64 / META_POOL_AVG_SIZE;
-
-        // Generic pool that will never queue and recycle connections.
-        let generic = MetaPool::create_one_pool(
-            builder.manager.clone(),
-            builder.config.timeouts.clone(),
-            generic_size,
-            QueueMode::None,
-            builder.runtime,
-        )?;
-
-        // Create a new Timeouts for the meta pool.  We use the provded Timeouts, except the `wait`
-        // part that we overload to never wait.  The meta pools are known to be rather small so
-        // it's better to wait for a new connection rather than hoping that one of the meta pooled
-        // connection will become available soon enough.
-        let timeouts = Timeouts {
-            wait: Some(Duration::ZERO),
-            create: builder.config.timeouts.create,
-            recycle: builder.config.timeouts.recycle,
-        };
-
-        Ok(MetaPool {
-            runtime: builder.runtime,
-            manager: builder.manager,
-            timeouts: timeouts,
-            queue_mode: builder.config.queue_mode,
-            meta: Cache::new(num_cached_ldb),
-            generic,
+        let runtime = builder.runtime.ok_or(BuildError::NoRuntimeSpecified)?;
+        let availability_changed = Arc::new(Notify::new());
+        let scheduler = Arc::new(Scheduler::new(availability_changed.clone()));
+        Ok(Self {
+            inner: Arc::new(MetaPoolInner {
+                manager: builder.manager,
+                connection_budget: Arc::new(Semaphore::new(builder.config.max_size)),
+                config: builder.config,
+                runtime,
+                pools: Mutex::new(HashMap::new()),
+                availability_changed,
+                idle_sequence: AtomicU64::new(0),
+                reclaimed: AtomicU64::new(0),
+                scheduler,
+            }),
+            _wrapper: PhantomData,
         })
     }
 
-    /// Internal wrapper to create a Pool<M, W>.
-    fn create_one_pool(
-        manager: Arc<M>,
-        timeouts: Timeouts,
-        size: usize,
-        queue_mode: QueueMode,
-        runtime: Option<Runtime>,
-    ) -> Result<Pool<M, W>, BuildError> {
-        let mut builder = Pool::builder(manager).config(PoolConfig {
-            max_size: size,
-            timeouts,
-            queue_mode,
-        });
-
-        if let Some(runtime) = runtime {
-            builder = builder.runtime(runtime);
-        }
-
-        builder.build()
-    }
-
-    /// Returns [`Manager`] of this [`Pool`].
+    /// Returns the manager shared by all identity pools.
     #[must_use]
     pub fn manager(&self) -> &M {
-        &self.manager
+        &self.inner.manager
     }
 
-    /// Meta version of `Pool::get()`.
+    /// Samples capacity, identity usage and database queues without backend calls.
+    ///
+    /// This is an observational snapshot, not a reservation or a consistent view
+    /// across all pools. See [`MetaPoolStatus`] for accounting boundaries.
+    #[must_use]
+    pub fn status(&self) -> MetaPoolStatus<M::LdbId> {
+        let identities: Vec<_> = self
+            .inner
+            .pools
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|((ldb_id, rolname), pool)| {
+                let slots = pool.inner.slots.lock().unwrap();
+                MetaPoolIdentityStatus {
+                    ldb_id: ldb_id.clone(),
+                    rolname: rolname.clone(),
+                    size: slots.size,
+                    idle: slots.vec.len(),
+                    users: pool.inner.users.load(Ordering::Relaxed),
+                }
+            })
+            .collect();
+        let database_queues: Vec<_> = self
+            .inner
+            .scheduler
+            .queue_lengths()
+            .into_iter()
+            .map(|(ldb_id, waiting)| MetaPoolDatabaseQueueStatus { ldb_id, waiting })
+            .collect();
+        let available = self.inner.connection_budget.available_permits();
+        MetaPoolStatus {
+            max_size: self.inner.config.max_size,
+            allocated: self.inner.config.max_size - available,
+            available,
+            idle: identities.iter().map(|identity| identity.idle).sum(),
+            waiting: database_queues.iter().map(|queue| queue.waiting).sum(),
+            reclaimed: self.inner.reclaimed.load(Ordering::Relaxed),
+            identities,
+            database_queues,
+        }
+    }
+
+    /// Gets a connection for exactly this database and role.
+    ///
+    /// `None` selects the configured default role. An explicit role is pooled
+    /// separately, even if its name matches the configured default user.
+    /// Uses the timeouts configured on the builder.
     pub async fn get(
         &self,
         ldb_id: &M::LdbId,
         rolname: Option<&str>,
     ) -> Result<W, PoolError<M::Error>> {
-        self.timeout_get(&self.timeouts, ldb_id, rolname).await
-    }
-
-    /// Meta version of `Pool::timeout_get()`.
-    ///
-    /// This function is internal only.  Caller isn't supposed to use it as we override the
-    /// timeouts for the per-ldb pool, so we entirely rely on using what is configured globally on
-    /// the [`MetaPool`] side.
-    ///
-    /// If `rolname` isn't `None` then it should override the [`MetaPool`] default user.  If that's
-    /// the case the returned object will be taken from the generic pool and therefore will never
-    /// be recycled.  This is because we don't have a way to securly switch an existing beckend
-    /// connection identity (we don't prevent users from calling e.g. `DISCARD ALL`), and we also
-    /// don't want to add another dimention to the [`MetaPool`].
-    async fn timeout_get(
-        &self,
-        timeouts: &Timeouts,
-        ldb_id: &M::LdbId,
-        rolname: Option<&str>,
-    ) -> Result<W, PoolError<M::Error>> {
-        // If a role name is specified, we directly get a connection from the generic pool.
-        if rolname.is_some()
-        {
-            return self.generic.get(ldb_id, rolname).await;
-        }
-
-        // Get a Pool from the metapool, or try to insert one if not found.
-        let entry = self
-            .meta
-            .entry(ldb_id.clone())
-            .or_insert_with(async {
-                let pool = MetaPool::create_one_pool(
-                    self.manager.clone(),
-                    timeouts.clone(),
-                    META_POOL_AVG_SIZE as usize,
-                    self.queue_mode,
-                    self.runtime,
-                )
-                // The builder requires a runtime, so pool construction cannot fail here.
-                .unwrap();
-
-                Arc::new(pool)
-            })
-            .await;
-
-        // Since we rely on the TinyLFU policy there is no guarantee that a just inserted entry
-        // passed the admission policy.  Since moka does not provide an API to know whether an
-        // insert passed the admission policy, we need to check whether it were inserted or not,
-        // and if not bail out and rely on the generic pool.
-        // Note that the meta pools are kept rather small, so if we get a timeout here we will
-        // ignore it and retry with the generic pool, using a longer timeout.
-        let conn = if entry.is_fresh() {
-            // Freshly inserted value, check if the key is in the cache.  We have to call
-            // `run_pending_tasks` first as otherwise the entry might still be present in some
-            // transient structure.
-            self.meta.run_pending_tasks().await;
-
-            if self.meta.contains_key(ldb_id) {
-                // Key still present, we can use the entry.
-                let pool = entry.into_value();
-                Some(pool.timeout_get(timeouts, ldb_id, rolname).await)
-            } else {
-                // Ldb didn't pass addmission control, we will have to use the generic pool.
-                None
-            }
-        } else {
-            // Existing entry, just use the value.
-            let pool = entry.into_value();
-            Some(pool.timeout_get(timeouts, ldb_id, rolname).await)
+        let key = (ldb_id.clone(), rolname.map(str::to_owned));
+        let pool = {
+            let mut pools = self.inner.pools.lock().unwrap();
+            // A local Pool clone protects a request that has not yet started checkout.
+            // Empty, unused groups need not survive forever after workload changes.
+            pools.retain(|_, pool| {
+                Arc::strong_count(&pool.inner) > 1
+                    || pool.inner.users.load(Ordering::Relaxed) != 0
+                    || pool.inner.slots.lock().unwrap().size != 0
+            });
+            pools
+                .entry(key)
+                .or_insert_with(|| {
+                    let mut builder = Pool::builder(self.inner.manager.clone())
+                        .config(self.inner.config)
+                        .runtime(self.inner.runtime);
+                    builder.connection_budget = Some(self.inner.connection_budget.clone());
+                    builder.coordinator = Some(Arc::downgrade(&self.inner));
+                    // The runtime was validated when the MetaPool was built.
+                    builder.build().expect("MetaPool supplies a runtime")
+                })
+                .clone()
         };
-
-        // If we got a PoolError::Timeout when trying to acquire a connection from a meta pool,
-        // ignore it and retry using the genric pool.  Everything other actual result (so
-        // everything except an attempted ldb insertion that didn't pass admission control) is
-        // returned as-is, whether it's an actual connection or an error.
-        match conn {
-            Some(res) => match res {
-                Err(PoolError::Timeout(_)) => (),
-                other => {
-                    return other;
-                }
-            },
-            _ => (),
-        }
-
-        // Could not get a connection from the meta pool, just use the generic pool.
-        self.generic.get(ldb_id, rolname).await
+        let request = self.inner.scheduler.enqueue(ldb_id.clone());
+        pool.scheduled_get(ldb_id, rolname, request)
+            .await
+            .map(W::from)
     }
 
-    /// Fully removes the cached pool for the given `ldb_id` if any.
+    /// Removes every role pool for the database.
     ///
-    /// Idle connections are dropped immediately. Connections still in use are dropped when
-    /// released. This does not wait for backend disconnection.
-    ///
-    /// The caller must prevent concurrent requests for this ldb if no new connections should be
-    /// created as there is no mechanism to avoid concurrent access.
-    ///
-    /// This does not affect the generic pool as those connections are automatically destroyed when
-    /// released.
+    /// Idle connections are dropped immediately; checked-out connections are
+    /// dropped when returned and remain counted until then. Requests waiting for
+    /// capacity on removed pools return `PoolError::Closed`.
+    /// The caller must prevent concurrent new requests if the database must stay
+    /// disconnected. This does not wait for backend disconnection.
     pub async fn disconnect_ldb(&self, ldb_id: &M::LdbId) {
-        if let Some(pool) = self.meta.remove(ldb_id).await {
+        let removed = {
+            let mut pools = self.inner.pools.lock().unwrap();
+            let keys: Vec<_> = pools
+                .keys()
+                .filter(|(db, _)| db == ldb_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| pools.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for pool in removed {
             pool.close();
         }
     }
 }
 
-// Implemented manually to avoid unnecessary trait bound on `W` type parameter.
 impl<M, W> fmt::Debug for MetaPool<M, W>
 where
     M: fmt::Debug + Manager,
@@ -233,9 +283,8 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetaPool")
-            .field("manager", &self.manager)
-            //.field("meta", &self.meta)
-            .field("generic", &self.generic)
+            .field("manager", &self.inner.manager)
+            .field("config", &self.inner.config)
             .finish()
     }
 }
@@ -291,7 +340,7 @@ where
     ///
     /// See [`BuildError`] for details.
     pub fn build(self) -> Result<MetaPool<M, W>, BuildError> {
-        // Cached pools use a wait timeout even when no timeouts are configured by the caller.
+        // Waiting for shared capacity requires the selected runtime.
         if self.runtime.is_none() {
             return Err(BuildError::NoRuntimeSpecified);
         }
@@ -341,5 +390,27 @@ where
     pub fn runtime(mut self, value: Runtime) -> Self {
         self.runtime = Some(value);
         self
+    }
+}
+
+#[cfg(all(test, feature = "rt_tokio_1"))]
+mod tests {
+    use super::*;
+    use crate::managed::budget_tests::{run, TestManager};
+
+    #[test]
+    fn empty_identity_metadata_is_pruned() {
+        run(async {
+            let pool = MetaPool::<TestManager>::builder(TestManager::default())
+                .max_size(1)
+                .runtime(Runtime::Tokio1)
+                .build()
+                .unwrap();
+            for db in 0..100 {
+                drop(pool.get(&db, Some("reader")).await.unwrap());
+                // The previous emptied group is pruned on the next request.
+                assert!(pool.inner.pools.lock().unwrap().len() <= 2);
+            }
+        });
     }
 }
