@@ -127,6 +127,25 @@ pub trait Manager: Sync + Send {
         rolname: Option<&str>,
     ) -> impl Future<Output = RecycleResult<Self::Error>> + Send;
 
+    /// Tries to switch an idle instance of [`Manager::Type`] to another database and role.
+    ///
+    /// A [`MetaPool`] whose connection budget is full calls this to hand an idle connection
+    /// over to the database and role that need one, instead of closing it and creating a new
+    /// one. The instance must come out as clean as a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instance couldn't be switched. The [`MetaPool`] then drops it and
+    /// creates a new one, which is what the default implementation leads to.
+    fn switch(
+        &self,
+        _obj: &mut Self::Type,
+        _ldb_id: &Self::LdbId,
+        _rolname: Option<&str>,
+    ) -> impl Future<Output = RecycleResult<Self::Error>> + Send {
+        async { Err(RecycleError::message("switching is not supported")) }
+    }
+
     /// Detaches an instance of [`Manager::Type`] from this [`Manager`].
     ///
     /// This method is called when using the [`Object::take()`] method for
@@ -162,9 +181,18 @@ where
     }
 }
 
-enum CreatePermit {
+enum CreatePermit<M: Manager> {
     Ready(Option<OwnedSemaphorePermit>),
+    /// An idle connection taken from another pool, holding its own capacity.
+    Switch(ObjectInner<M>),
     Retry,
+}
+
+/// What a request reserved, before any backend work.
+enum Reserved<M: Manager> {
+    Idle(ObjectInner<M>),
+    Switch(ObjectInner<M>),
+    Create(Option<OwnedSemaphorePermit>),
 }
 
 #[derive(Debug)]
@@ -441,17 +469,20 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                         QueueMode::None => None,
                     };
                     if let Some(inner_obj) = inner_obj {
-                        return Ok::<_, PoolError<M::Error>>((permit, Some(inner_obj), None));
+                        return Ok::<_, PoolError<M::Error>>((permit, Reserved::Idle(inner_obj)));
                     }
                     match self.acquire_connection_permit(&capacity_timeouts).await? {
                         CreatePermit::Ready(connection_permit) => {
-                            return Ok((permit, None, connection_permit));
+                            return Ok((permit, Reserved::Create(connection_permit)));
+                        }
+                        CreatePermit::Switch(inner_obj) => {
+                            return Ok((permit, Reserved::Switch(inner_obj)));
                         }
                         CreatePermit::Retry => (),
                     }
                 }
             };
-            let (permit, inner_obj, connection_permit) = if non_blocking {
+            let (permit, reserved) = if non_blocking {
                 reserve.await?
             } else {
                 apply_timeout(
@@ -466,12 +497,24 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                 request.complete();
             }
 
-            let inner_obj = if let Some(inner_obj) = inner_obj {
-                self.try_recycle(timeouts, inner_obj, ldb_id, rolname)
-                    .await?
-            } else {
-                self.try_create(timeouts, ldb_id, rolname, connection_permit)
-                    .await?
+            let inner_obj = match reserved {
+                Reserved::Idle(inner_obj) => {
+                    self.try_recycle(timeouts, inner_obj, ldb_id, rolname)
+                        .await?
+                }
+                Reserved::Switch(inner_obj) => {
+                    match self.try_switch(timeouts, inner_obj, ldb_id, rolname).await {
+                        Ok(inner_obj) => Some(inner_obj),
+                        Err(connection_permit) => {
+                            self.try_create(timeouts, ldb_id, rolname, connection_permit)
+                                .await?
+                        }
+                    }
+                }
+                Reserved::Create(connection_permit) => {
+                    self.try_create(timeouts, ldb_id, rolname, connection_permit)
+                        .await?
+                }
             };
             if let Some(inner_obj) = inner_obj {
                 users_guard.disarm();
@@ -537,11 +580,46 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         Ok(Some(unready_obj.ready()))
     }
 
+    // Hands an idle connection taken from another pool over to this one. On failure, closes the
+    // connection and returns its capacity, for a new connection to use.
+    async fn try_switch(
+        &self,
+        timeouts: &Timeouts,
+        mut inner: ObjectInner<M>,
+        ldb_id: &M::LdbId,
+        rolname: Option<&str>,
+    ) -> Result<ObjectInner<M>, Option<OwnedSemaphorePermit>> {
+        let switched = apply_timeout(
+            self.inner.runtime,
+            TimeoutType::Create,
+            timeouts.create,
+            self.inner.manager.switch(&mut inner.obj, ldb_id, rolname),
+        )
+        .await;
+        if switched.is_err() {
+            self.inner.manager.detach(&mut inner.obj);
+            let ObjectInner {
+                obj,
+                mut _connection_permit,
+                ..
+            } = inner;
+            drop(obj);
+            return Err(_connection_permit.permit.take());
+        }
+        self.inner.slots.lock().unwrap().size += 1;
+        inner.metrics.recycle_count += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inner.metrics.recycled = Some(Instant::now());
+        }
+        Ok(inner)
+    }
+
     // The shared budget counts idle objects and in-flight creation as well as checkouts.
     async fn acquire_connection_permit(
         &self,
         timeouts: &Timeouts,
-    ) -> Result<CreatePermit, PoolError<M::Error>> {
+    ) -> Result<CreatePermit<M>, PoolError<M::Error>> {
         let Some(budget) = &self.inner.connection_budget else {
             return Ok(CreatePermit::Ready(None));
         };
@@ -551,8 +629,11 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         let coordinator = self.inner.coordinator.as_ref().and_then(Weak::upgrade);
         if timeouts.wait == Some(Duration::ZERO) {
             if budget.available_permits() == 0 {
-                if let Some(coordinator) = &coordinator {
-                    let _ = coordinator.reclaim_idle(&self.inner);
+                if let Some(inner) = coordinator
+                    .as_ref()
+                    .and_then(|coordinator| coordinator.reclaim_idle(&self.inner))
+                {
+                    return Ok(CreatePermit::Switch(inner));
                 }
             }
             return budget
@@ -592,11 +673,11 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                 }
                 let result = acquire.as_mut().poll(cx);
                 if result.is_pending() {
-                    if let Some(coordinator) = &coordinator {
-                        if coordinator.reclaim_idle(&self.inner) {
-                            // A freed permit may have gone to an older waiter.
-                            cx.waker().wake_by_ref();
-                        }
+                    if let Some(inner) = coordinator
+                        .as_ref()
+                        .and_then(|coordinator| coordinator.reclaim_idle(&self.inner))
+                    {
+                        return std::task::Poll::Ready(Ok(CreatePermit::Switch(inner)));
                     }
                 }
                 result.map(|result| {
@@ -843,21 +924,18 @@ where
 }
 
 impl<M: Manager> PoolInner<M> {
-    fn reclaim_idle(&self, sequence: u64) -> bool {
+    // The connection leaves this pool but keeps its capacity, for the pool that takes it.
+    fn reclaim_idle(&self, sequence: u64) -> Option<ObjectInner<M>> {
         let mut slots = self.slots.lock().unwrap();
         if slots.vec.front().map(|obj| obj.idle_sequence) != Some(sequence) {
-            return false;
+            return None;
         }
-        let Ok(permit) = self.semaphore.try_acquire() else {
-            return false;
-        };
-        let mut inner = slots.vec.pop_front().unwrap();
+        let permit = self.semaphore.try_acquire().ok()?;
+        let inner = slots.vec.pop_front().unwrap();
         slots.size -= 1;
         drop(slots);
         drop(permit);
-        self.manager.detach(&mut inner.obj);
-        drop(inner);
-        true
+        Some(inner)
     }
 
     fn return_object(&self, mut inner: ObjectInner<M>) {

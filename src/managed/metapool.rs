@@ -12,8 +12,8 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 use super::{
-    scheduler::Scheduler, BuildError, Manager, Object, Pool, PoolBuilder, PoolConfig, PoolError,
-    PoolInner, Runtime, Timeouts,
+    scheduler::Scheduler, BuildError, Manager, Object, ObjectInner, Pool, PoolBuilder, PoolConfig,
+    PoolError, PoolInner, Runtime, Timeouts,
 };
 
 type PoolKey<L> = (L, Option<String>);
@@ -73,9 +73,10 @@ pub struct MetaPoolDatabaseQueueStatus<L> {
 /// Pools connections by database and role using a shared connection budget.
 ///
 /// Any identity can use all available capacity. When the budget is full, an idle
-/// connection from another identity can be destroyed to make room. Connections
-/// currently in use are never reclaimed. Named roles and the default role are
-/// distinct identities; recycling never requires switching database or role.
+/// connection from another identity is handed over with [`Manager::switch()`], or
+/// destroyed to make room if it can't be switched. Connections currently in use are
+/// never reclaimed. Named roles and the default role are distinct identities;
+/// recycling never requires switching database or role.
 ///
 /// Waiting requests are admitted in FIFO order within each database and round-robin
 /// order across databases. Roles share their database's turn. A turn ends once a
@@ -110,7 +111,7 @@ impl<M: Manager> MetaPoolInner<M> {
     // Reclaim one oldest idle connection for the admitted request, even if the
     // donor has queued requests. The scheduler decides which database gets the
     // next connection. Release registry locks before invoking the manager.
-    pub(super) fn reclaim_idle(&self, requester: &Arc<PoolInner<M>>) -> bool {
+    pub(super) fn reclaim_idle(&self, requester: &Arc<PoolInner<M>>) -> Option<ObjectInner<M>> {
         let candidate = {
             let pools = self.pools.lock().unwrap();
             pools
@@ -127,9 +128,8 @@ impl<M: Manager> MetaPoolInner<M> {
                 })
                 .min_by_key(|(sequence, _)| *sequence)
         };
-        let reclaimed =
-            candidate.map_or(false, |(sequence, pool)| pool.inner.reclaim_idle(sequence));
-        if reclaimed {
+        let reclaimed = candidate.and_then(|(sequence, pool)| pool.inner.reclaim_idle(sequence));
+        if reclaimed.is_some() {
             let _ = self.reclaimed.fetch_add(1, Ordering::Relaxed);
         }
         reclaimed

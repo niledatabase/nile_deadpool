@@ -22,8 +22,10 @@ pub(super) struct TestManager {
     created: AtomicUsize,
     fail_create: AtomicBool,
     fail_recycle: AtomicBool,
+    can_switch: AtomicBool,
     create_gate: Mutex<Option<Arc<Semaphore>>>,
     recycle_gate: Mutex<Option<Arc<Semaphore>>>,
+    switch_gate: Mutex<Option<Arc<Semaphore>>>,
 }
 
 #[derive(Debug)]
@@ -85,6 +87,24 @@ impl Manager for TestManager {
         } else {
             Ok(())
         }
+    }
+
+    async fn switch(
+        &self,
+        connection: &mut Connection,
+        db: &u32,
+        role: Option<&str>,
+    ) -> RecycleResult<Self::Error> {
+        let gate = self.switch_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        if !self.can_switch.load(Ordering::SeqCst) {
+            return Err(RecycleError::message("switching failed"));
+        }
+        connection.db = *db;
+        connection.role = role.map(str::to_owned);
+        Ok(())
     }
 }
 
@@ -979,5 +999,97 @@ fn metapool_status_excludes_backend_recycling_from_queues_and_evictions() {
         pool.manager().fail_recycle.store(true, Ordering::SeqCst);
         drop(pool.get(&1, None).await.unwrap());
         assert_eq!(pool.status().reclaimed, 0);
+    });
+}
+
+fn switching_metapool(size: usize, wait_timeout: Option<Duration>) -> MetaPool<TestManager> {
+    let manager = TestManager::default();
+    manager.can_switch.store(true, Ordering::SeqCst);
+    MetaPool::builder(manager)
+        .max_size(size)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(wait_timeout)
+        .create_timeout(Some(Duration::from_millis(50)))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn full_budget_switches_the_connection_idle_longest_instead_of_replacing_it() {
+    run(async {
+        // The first timeout never waits for capacity; the second goes through the waiting path.
+        for wait_timeout in [Some(Duration::ZERO), Some(Duration::from_secs(1))] {
+            let pool = switching_metapool(2, wait_timeout);
+            let first = pool.get(&1, None).await.unwrap();
+            let second = pool.get(&2, None).await.unwrap();
+            let (first_id, second_id) = (first.id, second.id);
+            let second_created = Object::metrics(&second).created;
+            drop(second);
+            drop(first);
+
+            let switched = pool.get(&3, Some("reader")).await.unwrap();
+            assert_eq!(switched.id, second_id);
+            assert_eq!((switched.db, switched.role.as_deref()), (3, Some("reader")));
+            // The connection keeps its age, so managers still retire it on time.
+            assert_eq!(Object::metrics(&switched).created, second_created);
+            drop(switched);
+
+            // It now belongs to its new database and role, and the other one is untouched.
+            assert_eq!(pool.get(&3, Some("reader")).await.unwrap().id, second_id);
+            assert_eq!(pool.get(&1, None).await.unwrap().id, first_id);
+            assert_eq!(pool.manager().created.load(Ordering::SeqCst), 2);
+            let status = pool.status();
+            assert_eq!((status.allocated, status.idle), (2, 2));
+        }
+    });
+}
+
+#[test]
+fn failed_or_stuck_switch_creates_a_connection_within_the_budget() {
+    run(async {
+        for stuck in [false, true] {
+            let pool = switching_metapool(1, Some(Duration::from_secs(1)));
+            drop(pool.get(&1, None).await.unwrap());
+            if stuck {
+                *pool.manager().switch_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+            } else {
+                pool.manager().can_switch.store(false, Ordering::SeqCst);
+            }
+            // Creating waits until the test looks: the old connection must be gone by then.
+            let create_gate = Arc::new(Semaphore::new(0));
+            *pool.manager().create_gate.lock().unwrap() = Some(create_gate.clone());
+            let live = pool.manager().live.clone();
+            let request = pool.get(&2, None);
+            let check = async {
+                tokio::time::sleep(Duration::from_millis(if stuck { 75 } else { 10 })).await;
+                assert_eq!(live.load(Ordering::SeqCst), 0);
+                create_gate.add_permits(1);
+            };
+            let (created, ()) = tokio::join!(request, check);
+            let created = created.unwrap();
+            assert_eq!((created.id, created.db), (1, 2));
+            assert_eq!(pool.status().allocated, 1);
+            drop(created);
+            assert_eq!(pool.status().idle, 1);
+        }
+    });
+}
+
+#[test]
+fn cancelled_switch_closes_the_connection_and_releases_capacity() {
+    run(async {
+        let pool = switching_metapool(1, Some(Duration::from_secs(1)));
+        drop(pool.get(&1, None).await.unwrap());
+        *pool.manager().switch_gate.lock().unwrap() = Some(Arc::new(Semaphore::new(0)));
+        let mut request = Box::pin(pool.get(&2, None));
+        assert_pending(request.as_mut()).await;
+        // The connection is open but between two databases, so neither may use it.
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.status().idle, 0);
+        assert_eq!(pool.status().allocated, 1);
+        drop(request);
+        assert_eq!(pool.manager().live.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.status().allocated, 0);
+        assert!(pool.get(&3, None).await.is_ok());
     });
 }
