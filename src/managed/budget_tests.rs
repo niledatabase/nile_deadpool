@@ -22,7 +22,7 @@ pub(super) struct TestManager {
     created: AtomicUsize,
     fail_create: AtomicBool,
     fail_recycle: AtomicBool,
-    can_switch: AtomicBool,
+    pub(super) can_switch: AtomicBool,
     create_gate: Mutex<Option<Arc<Semaphore>>>,
     recycle_gate: Mutex<Option<Arc<Semaphore>>>,
     switch_gate: Mutex<Option<Arc<Semaphore>>>,

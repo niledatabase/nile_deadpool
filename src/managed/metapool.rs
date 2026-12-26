@@ -1,10 +1,10 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     marker::PhantomData,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::Duration,
 };
@@ -91,6 +91,57 @@ pub struct MetaPool<M: Manager, W: From<Object<M>> = Object<M>> {
     _wrapper: PhantomData<fn() -> W>,
 }
 
+// Which pool each idle connection is in, the one idle longest first. Its lock may be taken while
+// a pool's slots are locked, never the other way around.
+pub(super) struct IdleList<M: Manager> {
+    next_sequence: AtomicU64,
+    pools: Mutex<BTreeMap<u64, Weak<PoolInner<M>>>>,
+}
+
+// An idle connection's place in the list. Dropping it takes the connection off the list.
+pub(super) struct IdleEntry<M: Manager> {
+    list: Arc<IdleList<M>>,
+    pub(super) sequence: u64,
+}
+
+impl<M: Manager> IdleList<M> {
+    pub(super) fn add(self: &Arc<Self>, pool: &Arc<PoolInner<M>>) -> IdleEntry<M> {
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .pools
+            .lock()
+            .unwrap()
+            .insert(sequence, Arc::downgrade(pool));
+        IdleEntry {
+            list: self.clone(),
+            sequence,
+        }
+    }
+
+    fn oldest(&self, from: u64) -> Option<(u64, Weak<PoolInner<M>>)> {
+        let pools = self.pools.lock().unwrap();
+        pools
+            .range(from..)
+            .next()
+            .map(|(sequence, pool)| (*sequence, pool.clone()))
+    }
+}
+
+// Leaves out the list, which every idle connection shares.
+impl<M: Manager> fmt::Debug for IdleEntry<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdleEntry")
+            .field("sequence", &self.sequence)
+            .finish()
+    }
+}
+
+impl<M: Manager> Drop for IdleEntry<M> {
+    fn drop(&mut self) {
+        let _ = self.list.pools.lock().unwrap().remove(&self.sequence);
+    }
+}
+
 pub(super) struct MetaPoolInner<M: Manager> {
     manager: Arc<M>,
     config: PoolConfig,
@@ -98,41 +149,32 @@ pub(super) struct MetaPoolInner<M: Manager> {
     pools: Mutex<HashMap<PoolKey<M::LdbId>, Pool<M>>>,
     connection_budget: Arc<Semaphore>,
     pub(super) availability_changed: Arc<Notify>,
-    idle_sequence: AtomicU64,
+    pub(super) idle: Arc<IdleList<M>>,
     reclaimed: AtomicU64,
     pub(super) scheduler: Arc<Scheduler<M::LdbId>>,
 }
 
 impl<M: Manager> MetaPoolInner<M> {
-    pub(super) fn next_idle_sequence(&self) -> u64 {
-        self.idle_sequence.fetch_add(1, Ordering::Relaxed)
-    }
-
     // Reclaim one oldest idle connection for the admitted request, even if the
     // donor has queued requests. The scheduler decides which database gets the
-    // next connection. Release registry locks before invoking the manager.
+    // next connection. No lock is held when this returns, so the caller can invoke the manager.
     pub(super) fn reclaim_idle(&self, requester: &Arc<PoolInner<M>>) -> Option<ObjectInner<M>> {
-        let candidate = {
-            let pools = self.pools.lock().unwrap();
-            pools
-                .values()
-                .filter_map(|pool| {
-                    if Arc::ptr_eq(&pool.inner, requester) {
-                        return None;
-                    }
-                    let slots = pool.inner.slots.lock().unwrap();
-                    slots
-                        .vec
-                        .front()
-                        .map(|obj| (obj.idle_sequence, pool.clone()))
-                })
-                .min_by_key(|(sequence, _)| *sequence)
-        };
-        let reclaimed = candidate.and_then(|(sequence, pool)| pool.inner.reclaim_idle(sequence));
-        if reclaimed.is_some() {
-            let _ = self.reclaimed.fetch_add(1, Ordering::Relaxed);
+        let mut from = 0;
+        while let Some((sequence, pool)) = self.idle.oldest(from) {
+            from = sequence + 1;
+            let Some(pool) = pool.upgrade() else {
+                continue;
+            };
+            if Arc::ptr_eq(&pool, requester) {
+                continue;
+            }
+            // If the connection was taken in the meantime, try the one idle longest after it.
+            if let Some(reclaimed) = pool.reclaim_idle(sequence) {
+                let _ = self.reclaimed.fetch_add(1, Ordering::Relaxed);
+                return Some(reclaimed);
+            }
         }
-        reclaimed
+        None
     }
 }
 
@@ -154,7 +196,10 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
                 runtime,
                 pools: Mutex::new(HashMap::new()),
                 availability_changed,
-                idle_sequence: AtomicU64::new(0),
+                idle: Arc::new(IdleList {
+                    next_sequence: AtomicU64::new(0),
+                    pools: Mutex::new(BTreeMap::new()),
+                }),
                 reclaimed: AtomicU64::new(0),
                 scheduler,
             }),
@@ -412,5 +457,109 @@ mod tests {
                 assert!(pool.inner.pools.lock().unwrap().len() <= 2);
             }
         });
+    }
+
+    fn metapool(size: usize, wait_timeout: Option<Duration>) -> MetaPool<TestManager> {
+        MetaPool::builder(TestManager::default())
+            .max_size(size)
+            .wait_timeout(wait_timeout)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .unwrap()
+    }
+
+    fn listed(pool: &MetaPool<TestManager>) -> usize {
+        pool.inner.idle.pools.lock().unwrap().len()
+    }
+
+    #[test]
+    fn reclaiming_takes_the_next_connection_when_the_oldest_cannot_be_taken() {
+        run(async {
+            let pool = metapool(2, Some(Duration::ZERO));
+            drop(pool.get(&1, None).await.unwrap());
+            drop(pool.get(&2, None).await.unwrap());
+            // As if requests for database 1 had reserved its pool and were about to reuse it.
+            let oldest = pool.inner.pools.lock().unwrap()[&(1, None)].clone();
+            let reserved = oldest.inner.semaphore.try_acquire_many(2).unwrap();
+
+            let _connection = pool.get(&3, None).await.unwrap();
+            drop(reserved);
+            assert_eq!(oldest.status().available, 1);
+            assert_eq!(pool.status().reclaimed, 1);
+        });
+    }
+
+    #[test]
+    fn connections_leave_the_idle_list_however_they_stop_being_idle() {
+        run(async {
+            // Reused by its own database, then switched to another one.
+            let pool = metapool(1, Some(Duration::ZERO));
+            pool.manager().can_switch.store(true, Ordering::SeqCst);
+            drop(pool.get(&1, None).await.unwrap());
+            for db in [1, 2] {
+                assert_eq!(listed(&pool), 1);
+                let _in_use = pool.get(&db, None).await.unwrap();
+                assert_eq!(listed(&pool), 0);
+            }
+
+            // Removed by Pool::retain().
+            let pool = metapool(2, Some(Duration::ZERO));
+            drop(pool.get(&1, None).await.unwrap());
+            let first = pool.inner.pools.lock().unwrap()[&(1, None)].clone();
+            let _ = first.retain(|_, _| false);
+            assert_eq!(listed(&pool), 0);
+
+            // Closed with their database.
+            drop(pool.get(&1, None).await.unwrap());
+            pool.disconnect_ldb(&1).await;
+            assert_eq!(listed(&pool), 0);
+
+            // Dropped with their pool. A reservation keeps close() from closing the connection.
+            drop(pool.get(&2, None).await.unwrap());
+            let second = pool.inner.pools.lock().unwrap()[&(2, None)].clone();
+            let reserved = second.inner.semaphore.try_acquire_many(2).unwrap();
+            pool.disconnect_ldb(&2).await;
+            assert_eq!(listed(&pool), 1);
+            drop(reserved);
+            drop(second);
+            assert_eq!(listed(&pool), 0);
+        });
+    }
+
+    #[test]
+    fn idle_list_matches_the_idle_connections_after_concurrent_churn() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let pool = Arc::new(metapool(4, Some(Duration::from_secs(5))));
+                let mut tasks = Vec::new();
+                for i in 0..16 {
+                    let pool = pool.clone();
+                    tasks.push(tokio::spawn(async move {
+                        for round in 0..200 {
+                            match pool.get(&((i + round) % 6), None).await {
+                                Ok(connection) => {
+                                    tokio::task::yield_now().await;
+                                    drop(connection);
+                                }
+                                Err(PoolError::Closed) => (),
+                                Err(e) => panic!("{e:?}"),
+                            }
+                            if i == 0 && round % 20 == 0 {
+                                pool.disconnect_ldb(&(round % 6)).await;
+                            }
+                        }
+                    }));
+                }
+                for task in tasks {
+                    task.await.unwrap();
+                }
+                let status = pool.status();
+                assert_eq!(status.idle, status.allocated);
+                assert_eq!(listed(&pool), status.idle);
+            });
     }
 }
