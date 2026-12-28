@@ -125,7 +125,7 @@ fn builder(manager: &Arc<TestManager>, budget: &Arc<Semaphore>) -> PoolBuilder<T
     builder
 }
 
-async fn assert_pending<T>(mut future: Pin<&mut impl Future<Output = T>>) {
+pub(super) async fn assert_pending<T>(mut future: Pin<&mut impl Future<Output = T>>) {
     poll_fn(|cx| {
         assert!(future.as_mut().poll(cx).is_pending());
         Poll::Ready(())
