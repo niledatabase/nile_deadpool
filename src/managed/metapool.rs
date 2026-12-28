@@ -16,7 +16,7 @@ use super::{
     PoolError, PoolInner, Runtime, Timeouts,
 };
 
-type PoolKey<L> = (L, Option<String>);
+pub(super) type PoolKey<L> = (L, Option<String>);
 
 /// An observational snapshot of a [`MetaPool`].
 ///
@@ -176,6 +176,27 @@ impl<M: Manager> MetaPoolInner<M> {
         }
         None
     }
+
+    // Called by whatever takes a pool's last connection or ends a request in it, so that empty
+    // pools don't need to be searched for. No lock may be held.
+    pub(super) fn remove_if_empty(&self, pool: &PoolInner<M>) {
+        let Some(key) = &pool.key else {
+            return;
+        };
+        let mut pools = self.pools.lock().unwrap();
+        // After a disconnect, the database may already have a new pool.
+        let registered = pools
+            .get(key)
+            .is_some_and(|registered| std::ptr::eq(&*registered.inner, pool));
+        let mut slots = pool.slots.lock().unwrap();
+        if registered && pool.users.load(Ordering::Relaxed) == 0 && slots.size == 0 {
+            let _ = pools.remove(key);
+            // Close it like a disconnected pool. A leftover handle must not create or keep
+            // connections, since disconnect_ldb() couldn't reach them.
+            slots.max_size = 0;
+            pool.semaphore.close();
+        }
+    }
 }
 
 impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
@@ -269,25 +290,22 @@ impl<M: Manager + 'static, W: From<Object<M>> + 'static> MetaPool<M, W> {
         let key = (ldb_id.clone(), rolname.map(str::to_owned));
         let pool = {
             let mut pools = self.inner.pools.lock().unwrap();
-            // A local Pool clone protects a request that has not yet started checkout.
-            // Empty, unused groups need not survive forever after workload changes.
-            pools.retain(|_, pool| {
-                Arc::strong_count(&pool.inner) > 1
-                    || pool.inner.users.load(Ordering::Relaxed) != 0
-                    || pool.inner.slots.lock().unwrap().size != 0
-            });
-            pools
+            let pool = pools
                 .entry(key)
-                .or_insert_with(|| {
+                .or_insert_with_key(|key| {
                     let mut builder =
                         PoolBuilder::with_config(self.inner.manager.clone(), self.inner.config)
                             .runtime(self.inner.runtime);
                     builder.connection_budget = Some(self.inner.connection_budget.clone());
                     builder.coordinator = Some(Arc::downgrade(&self.inner));
+                    builder.key = Some(key.clone());
                     // The runtime was validated when the MetaPool was built.
                     builder.build().expect("MetaPool supplies a runtime")
                 })
-                .clone()
+                .clone();
+            // Counted before the lock is released, so that the pool isn't removed before checkout.
+            let _ = pool.inner.users.fetch_add(1, Ordering::Relaxed);
+            pool
         };
         let request = self.inner.scheduler.enqueue(ldb_id.clone());
         pool.scheduled_get(ldb_id, rolname, request)
@@ -440,8 +458,16 @@ where
 
 #[cfg(all(test, feature = "rt_tokio_1"))]
 mod tests {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Wake},
+    };
+
     use super::*;
-    use crate::managed::budget_tests::{run, TestManager};
+    use crate::managed::{
+        budget_tests::{assert_pending, run, TestManager},
+        QueueMode,
+    };
 
     #[test]
     fn empty_identity_metadata_is_pruned() {
@@ -453,8 +479,8 @@ mod tests {
                 .unwrap();
             for db in 0..100 {
                 drop(pool.get(&db, Some("reader")).await.unwrap());
-                // The previous emptied group is pruned on the next request.
-                assert!(pool.inner.pools.lock().unwrap().len() <= 2);
+                // Taking the previous group's only connection removed that group.
+                assert_eq!(registered(&pool), 1);
             }
         });
     }
@@ -470,6 +496,138 @@ mod tests {
 
     fn listed(pool: &MetaPool<TestManager>) -> usize {
         pool.inner.idle.pools.lock().unwrap().len()
+    }
+
+    fn registered(pool: &MetaPool<TestManager>) -> usize {
+        pool.inner.pools.lock().unwrap().len()
+    }
+
+    #[test]
+    fn requests_that_end_without_a_connection_leave_no_pool() {
+        run(async {
+            let pool = metapool(1, Some(Duration::from_millis(1)));
+            let _in_use = pool.get(&1, None).await.unwrap();
+            assert!(pool.get(&2, None).await.is_err());
+            assert_eq!(registered(&pool), 1);
+
+            let mut cancelled = Box::pin(pool.get(&2, None));
+            assert_pending(cancelled.as_mut()).await;
+            assert_eq!(registered(&pool), 2);
+            drop(cancelled);
+            assert_eq!(registered(&pool), 1);
+        });
+    }
+
+    #[test]
+    fn connections_taken_out_for_good_leave_no_pool() {
+        run(async {
+            let pool = metapool(1, Some(Duration::ZERO));
+            let connection = pool.get(&1, None).await.unwrap();
+            let handle = Object::pool(&connection).unwrap();
+            drop(Object::take(connection));
+            assert_eq!(registered(&pool), 0);
+            // disconnect_ldb() couldn't reach connections that the handle creates or keeps.
+            assert!(matches!(handle.get(&1, None).await, Err(PoolError::Closed)));
+            assert_eq!(handle.status().max_size, 0);
+
+            let connection = pool.get(&1, None).await.unwrap();
+            let handle = Object::pool(&connection).unwrap();
+            drop(connection);
+            let _ = handle.retain(|_, _| false);
+            assert_eq!(registered(&pool), 0);
+
+            // Never kept for reuse.
+            let pool = MetaPool::<TestManager>::builder(TestManager::default())
+                .config(PoolConfig {
+                    max_size: 1,
+                    queue_mode: QueueMode::None,
+                    ..PoolConfig::default()
+                })
+                .runtime(Runtime::Tokio1)
+                .build()
+                .unwrap();
+            drop(pool.get(&1, None).await.unwrap());
+            assert_eq!(registered(&pool), 0);
+        });
+    }
+
+    #[test]
+    fn a_pool_closed_through_its_handle_is_replaced_once_empty() {
+        run(async {
+            let pool = metapool(1, Some(Duration::ZERO));
+            for returned_first in [true, false] {
+                let connection = pool.get(&1, None).await.unwrap();
+                let handle = Object::pool(&connection).unwrap();
+                if returned_first {
+                    drop(connection);
+                    handle.close();
+                } else {
+                    handle.close();
+                    drop(connection);
+                }
+                assert_eq!(registered(&pool), 0);
+            }
+            assert!(pool.get(&1, None).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn emptying_a_disconnected_pool_keeps_the_pool_that_replaced_it() {
+        run(async {
+            let pool = metapool(2, Some(Duration::ZERO));
+            let old = pool.get(&1, None).await.unwrap();
+            // Like a request still in progress, this keeps the old pool around.
+            let _handle = Object::pool(&old).unwrap();
+            pool.disconnect_ldb(&1).await;
+            drop(pool.get(&1, None).await.unwrap());
+            drop(old);
+            assert_eq!(pool.status().idle, 1);
+        });
+    }
+
+    #[test]
+    fn a_pool_with_connections_left_is_kept() {
+        run(async {
+            let pool = metapool(2, Some(Duration::ZERO));
+            let first = pool.get(&1, None).await.unwrap();
+            let second = pool.get(&1, None).await.unwrap();
+            drop(first);
+            drop(Object::take(second));
+            assert_eq!(pool.status().idle, 1);
+        });
+    }
+
+    struct NoWaker;
+
+    impl Wake for NoWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    #[test]
+    fn a_pool_is_kept_while_a_request_is_about_to_use_it() {
+        // Two databases compete for one connection. Neither thread waits to be woken, so that one
+        // often takes the connection just as the other looks up its own pool.
+        let pool = metapool(1, None);
+        let compete = |db: u32| {
+            let waker = Arc::new(NoWaker).into();
+            let mut cx = Context::from_waker(&waker);
+            for _ in 0..5_000 {
+                let mut request = Box::pin(pool.get(&db, None));
+                let connection = loop {
+                    if let Poll::Ready(result) = request.as_mut().poll(&mut cx) {
+                        break result.expect("the pool was removed");
+                    }
+                    std::thread::yield_now();
+                };
+                drop(connection);
+            }
+        };
+        std::thread::scope(|scope| {
+            let _ = scope.spawn(|| compete(1));
+            let _ = scope.spawn(|| compete(2));
+        });
+        assert_eq!(registered(&pool), 1);
+        assert_eq!(pool.status().idle, 1);
     }
 
     #[test]

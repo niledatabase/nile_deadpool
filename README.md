@@ -19,7 +19,7 @@ All identities share a connection budget. Any identity can use all available
 capacity. When the budget is full, the oldest available idle connection from
 another identity is closed to make room. Connections in use are never reclaimed.
 There is no fixed reservation per database or role, and empty groups are removed
-as requests arrive. Idle connections are kept for reuse until capacity is needed;
+right away. Idle connections are kept for reuse until capacity is needed;
 there is no background idle expiry in this implementation.
 
 Waiting requests take turns by database, with FIFO ordering within each database.

@@ -11,7 +11,7 @@ use crate::Runtime;
 
 use super::{
     hooks::{Hook, Hooks},
-    metapool::MetaPoolInner,
+    metapool::{MetaPoolInner, PoolKey},
     Manager, Object, Pool, PoolConfig, QueueMode, Timeouts,
 };
 
@@ -57,6 +57,7 @@ where
     pub(crate) hooks: Hooks<M>,
     pub(crate) connection_budget: Option<Arc<Semaphore>>,
     pub(super) coordinator: Option<Weak<MetaPoolInner<M>>>,
+    pub(super) key: Option<PoolKey<M::LdbId>>,
     _wrapper: PhantomData<fn() -> W>,
 }
 
@@ -96,6 +97,7 @@ where
             hooks: Hooks::default(),
             connection_budget: None,
             coordinator: None,
+            key: None,
             _wrapper: PhantomData,
         }
     }

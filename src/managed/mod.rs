@@ -270,6 +270,8 @@ impl<M: Manager> Object<M> {
     ///
     /// Since [`Object`]s only hold a [`Weak`] reference to the [`Pool`] they
     /// come from, this can fail and return [`None`] instead.
+    ///
+    /// A [`MetaPool`] closes this [`Pool`] once it has no connections or requests left.
     pub fn pool(this: &Self) -> Option<Pool<M>> {
         this.pool.upgrade().map(|inner| Pool {
             inner,
@@ -371,6 +373,7 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                 semaphore: Semaphore::new(builder.config.max_size),
                 connection_budget: builder.connection_budget,
                 coordinator: builder.coordinator,
+                key: builder.key,
                 availability_changed: Notify::new(),
                 config: builder.config,
                 hooks: builder.hooks,
@@ -426,10 +429,14 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
         rolname: Option<&str>,
         mut request: Option<scheduler::Request<M::LdbId>>,
     ) -> Result<W, PoolError<M::Error>> {
-        let _ = self.inner.users.fetch_add(1, Ordering::Relaxed);
+        // MetaPool::get() already counted its request.
+        if request.is_none() {
+            let _ = self.inner.users.fetch_add(1, Ordering::Relaxed);
+        }
         let users_guard = DropGuard(|| {
             let _ = self.inner.users.fetch_sub(1, Ordering::Relaxed);
             if let Some(coordinator) = self.inner.coordinator.as_ref().and_then(Weak::upgrade) {
+                coordinator.remove_if_empty(&self.inner);
                 coordinator.availability_changed.notify_waiters();
             }
         });
@@ -779,6 +786,8 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
             slots.vec.reserve_exact(additional);
             self.inner.semaphore.add_permits(additional);
         }
+        drop(slots);
+        self.inner.remove_if_empty();
     }
 
     /// Retains only the objects specified by the given function.
@@ -826,6 +835,8 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
             }
         }
         guard.size -= removed.len();
+        drop(guard);
+        self.inner.remove_if_empty();
         RetainResult {
             retained: i,
             removed,
@@ -893,6 +904,8 @@ struct PoolInner<M: Manager> {
     semaphore: Semaphore,
     connection_budget: Option<Arc<Semaphore>>,
     coordinator: Option<Weak<metapool::MetaPoolInner<M>>>,
+    // The database and role this pool is registered under in its MetaPool.
+    key: Option<metapool::PoolKey<M::LdbId>>,
     availability_changed: Notify,
     config: PoolConfig,
     runtime: Option<Runtime>,
@@ -926,6 +939,12 @@ where
 }
 
 impl<M: Manager> PoolInner<M> {
+    fn remove_if_empty(&self) {
+        if let Some(coordinator) = self.coordinator.as_ref().and_then(Weak::upgrade) {
+            coordinator.remove_if_empty(self);
+        }
+    }
+
     // The connection leaves this pool but keeps its capacity, for the pool that takes it.
     fn reclaim_idle(&self, sequence: u64) -> Option<ObjectInner<M>> {
         let mut slots = self.slots.lock().unwrap();
@@ -937,8 +956,12 @@ impl<M: Manager> PoolInner<M> {
         let mut inner = slots.vec.pop_front().unwrap();
         inner.idle_entry = None;
         slots.size -= 1;
+        let empty = slots.size == 0;
         drop(slots);
         drop(permit);
+        if empty {
+            self.remove_if_empty();
+        }
         Some(inner)
     }
 
@@ -954,6 +977,7 @@ impl<M: Manager> PoolInner<M> {
             if add_permits {
                 self.semaphore.add_permits(1);
             }
+            self.remove_if_empty();
         } else if slots.size <= slots.max_size {
             let coordinator = self.coordinator.as_ref().and_then(Weak::upgrade);
             if let Some(coordinator) = &coordinator {
@@ -971,6 +995,7 @@ impl<M: Manager> PoolInner<M> {
             slots.size -= 1;
             drop(slots);
             self.manager.detach(&mut inner.obj);
+            self.remove_if_empty();
         }
     }
     fn detach_object(&self, obj: &mut M::Type) {
@@ -983,6 +1008,7 @@ impl<M: Manager> PoolInner<M> {
             self.semaphore.add_permits(1);
         }
         self.manager.detach(obj);
+        self.remove_if_empty();
     }
 }
 
