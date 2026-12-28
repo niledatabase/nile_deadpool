@@ -244,7 +244,8 @@ pub(crate) struct ObjectInner<M: Manager> {
     // Keep capacity reserved until the object is dropped or detached from pool management.
     // This field follows `obj` so the object is dropped before capacity is released.
     _connection_permit: ConnectionPermit,
-    idle_sequence: u64,
+    // Set while the connection is idle in a MetaPool.
+    idle_entry: Option<metapool::IdleEntry<M>>,
 }
 
 impl<M: Manager> Object<M> {
@@ -468,7 +469,8 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                         QueueMode::Lifo => self.inner.slots.lock().unwrap().vec.pop_back(),
                         QueueMode::None => None,
                     };
-                    if let Some(inner_obj) = inner_obj {
+                    if let Some(mut inner_obj) = inner_obj {
+                        inner_obj.idle_entry = None;
                         return Ok::<_, PoolError<M::Error>>((permit, Reserved::Idle(inner_obj)));
                     }
                     match self.acquire_connection_permit(&capacity_timeouts).await? {
@@ -717,7 +719,7 @@ impl<M: Manager, W: From<Object<M>>> Pool<M, W> {
                         .and_then(Weak::upgrade)
                         .map(|coordinator| coordinator.availability_changed.clone()),
                 },
-                idle_sequence: 0,
+                idle_entry: None,
             }),
             pool: &self.inner,
         };
@@ -927,18 +929,20 @@ impl<M: Manager> PoolInner<M> {
     // The connection leaves this pool but keeps its capacity, for the pool that takes it.
     fn reclaim_idle(&self, sequence: u64) -> Option<ObjectInner<M>> {
         let mut slots = self.slots.lock().unwrap();
-        if slots.vec.front().map(|obj| obj.idle_sequence) != Some(sequence) {
+        let oldest = slots.vec.front()?.idle_entry.as_ref()?;
+        if oldest.sequence != sequence {
             return None;
         }
         let permit = self.semaphore.try_acquire().ok()?;
-        let inner = slots.vec.pop_front().unwrap();
+        let mut inner = slots.vec.pop_front().unwrap();
+        inner.idle_entry = None;
         slots.size -= 1;
         drop(slots);
         drop(permit);
         Some(inner)
     }
 
-    fn return_object(&self, mut inner: ObjectInner<M>) {
+    fn return_object(self: &Arc<Self>, mut inner: ObjectInner<M>) {
         let _ = self.users.fetch_sub(1, Ordering::Relaxed);
         let mut slots = self.slots.lock().unwrap();
         if self.config.queue_mode == QueueMode::None {
@@ -953,7 +957,7 @@ impl<M: Manager> PoolInner<M> {
         } else if slots.size <= slots.max_size {
             let coordinator = self.coordinator.as_ref().and_then(Weak::upgrade);
             if let Some(coordinator) = &coordinator {
-                inner.idle_sequence = coordinator.next_idle_sequence();
+                inner.idle_entry = Some(coordinator.idle.add(self));
             }
             slots.vec.push_back(inner);
             drop(slots);
